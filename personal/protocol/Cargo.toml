@@ -1,0 +1,15 @@
+[package]
+name = "rustdesk-personal-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+
+[features]
+network = ["dep:ring", "dep:tokio-rustls", "tokio/net", "tokio/time"]
+
+[dependencies]
+ring = { version = "0.17", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }

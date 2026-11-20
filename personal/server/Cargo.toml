@@ -1,0 +1,26 @@
+[package]
+name = "rustdesk-personal-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+fs2 = "0.4"
+hex = "0.4"
+log = "0.4"
+ring = "0.17"
+rustdesk-personal-protocol = { path = "../protocol" }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.6"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rcgen = "0.13"
+rustdesk-personal-protocol = { path = "../protocol", features = ["network"] }

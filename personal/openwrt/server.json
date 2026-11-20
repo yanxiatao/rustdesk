@@ -1,0 +1,7 @@
+{
+  "listen": ["::1"],
+  "control_port": 21116,
+  "relay_port": 21117,
+  "relay_mbps": 8,
+  "lan_broadcast": null
+}

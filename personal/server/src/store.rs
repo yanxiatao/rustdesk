@@ -1,0 +1,169 @@
+use anyhow::{bail, ensure, Context, Result};
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use rustdesk_personal_protocol::{Roles, Secret, VERSION};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const MAX_DEVICES: usize = 32;
+pub const CODE_TTL: u64 = 600;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WakeTarget {
+    pub mac: [u8; 6],
+    pub via: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub public_key: Secret,
+    pub token_verifier: Secret,
+    pub alias: String,
+    pub platform: String,
+    pub roles: Roles,
+    pub tags: Vec<String>,
+    pub note: String,
+    pub wake: Option<WakeTarget>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PairCode {
+    pub verifier: Secret,
+    pub roles: Roles,
+    pub expires: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Data {
+    pub version: u16,
+    pub devices: BTreeMap<String, Record>,
+    pub codes: Vec<PairCode>,
+}
+
+pub struct Store {
+    path: PathBuf,
+    _lock: File,
+    pub data: Data,
+}
+
+impl Store {
+    pub fn open(dir: &Path, create: bool) -> Result<Self> {
+        let lock = dir.join("state.lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(lock).context("open state lock")?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .context("another server or command owns the state")?;
+        let path = dir.join("devices.json");
+        let data = match fs::read(&path) {
+            Ok(bytes) => {
+                ensure!(bytes.len() <= 128 * 1024, "state file exceeds size limit");
+                serde_json::from_slice::<Data>(&bytes).context("invalid device state")?
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && create => Data {
+                version: VERSION,
+                devices: BTreeMap::new(),
+                codes: Vec::new(),
+            },
+            Err(err) => return Err(err).context("open device state"),
+        };
+        ensure!(data.version == VERSION, "unsupported state version");
+        ensure!(data.devices.len() <= MAX_DEVICES, "too many paired devices");
+        Ok(Self {
+            path,
+            _lock: lock,
+            data,
+        })
+    }
+
+    pub fn replace(&mut self, data: Data) -> Result<()> {
+        let parent = self.path.parent().context("state directory is missing")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(file.as_file_mut(), &data)?;
+        file.as_file_mut().write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path).context("replace device state")?;
+        // Once rename succeeds, live authorization decisions must follow the new file.
+        self.data = data;
+        #[cfg(unix)]
+        if let Err(err) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            log::error!("failed to sync state directory after rename: {err}");
+        }
+        Ok(())
+    }
+
+    pub fn create_code(&mut self, roles: Roles) -> Result<Secret> {
+        let mut next = self.data.clone();
+        let now = unix_time();
+        next.codes.retain(|entry| entry.expires > now);
+        if next.codes.len() >= MAX_DEVICES {
+            bail!("too many outstanding codes");
+        }
+        let code = random::<32>()?;
+        next.codes.push(PairCode {
+            verifier: verifier(&code),
+            roles,
+            expires: now + CODE_TTL,
+        });
+        self.replace(next)?;
+        Ok(code)
+    }
+}
+
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut output = [0; N];
+    SystemRandom::new()
+        .fill(&mut output)
+        .map_err(|_| anyhow::anyhow!("system random source failed"))?;
+    Ok(output)
+}
+
+pub fn verifier(secret: &Secret) -> Secret {
+    let tag = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, secret),
+        b"rd-personal/auth/v1",
+    );
+    let mut output = [0; 32];
+    output.copy_from_slice(tag.as_ref());
+    output
+}
+
+pub fn verify(secret: &Secret, expected: &Secret) -> bool {
+    hmac::verify(
+        &hmac::Key::new(hmac::HMAC_SHA256, secret),
+        b"rd-personal/auth/v1",
+        expected,
+    )
+    .is_ok()
+}
+
+pub fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+pub fn valid_text(text: &str, max: usize) -> bool {
+    text.len() <= max && !text.chars().any(char::is_control)
+}

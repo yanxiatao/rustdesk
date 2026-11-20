@@ -1,0 +1,313 @@
+use super::*;
+use protocol::{network, RelaySide, SessionKind};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+use std::net::Ipv6Addr;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    _tasks: tokio::task::JoinSet<Result<()>>,
+    control: SocketAddr,
+    relay: SocketAddr,
+    root: Vec<u8>,
+    owner: Secret,
+}
+
+impl Fixture {
+    async fn start(ip: IpAddr) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let ca_key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(Vec::new())?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = params.self_signed(&ca_key)?;
+        let server_key = KeyPair::generate()?;
+        let server =
+            CertificateParams::new(vec![ip.to_string()])?.signed_by(&server_key, &ca, &ca_key)?;
+        std::fs::write(dir.path().join("tls.crt"), server.pem())?;
+        std::fs::write(dir.path().join("tls.key"), server_key.serialize_pem())?;
+        let control = tcp_listener(SocketAddr::new(ip, 0))?;
+        let stun = udp_socket(control.local_addr()?)?;
+        let relay = tcp_listener(SocketAddr::new(ip, 0))?;
+        let control_addr = control.local_addr()?;
+        let relay_addr = relay.local_addr()?;
+        let mut store = store::Store::open(dir.path(), true)?;
+        let owner = store.create_code(Roles {
+            admin: true,
+            control: true,
+            host: false,
+        })?;
+        let hub = Arc::new(Mutex::new(Hub::new(store, None, 8)));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(control_listener(
+            control,
+            hub.clone(),
+            tls(dir.path())?,
+            Arc::new(Semaphore::new(10)),
+        ));
+        tasks.spawn(stun_listener(stun, hub.clone()));
+        tasks.spawn(relay_listener(
+            relay,
+            hub,
+            Arc::new(Budget::new(8)),
+            Arc::new(Semaphore::new(10)),
+        ));
+        Ok(Self {
+            _dir: dir,
+            _tasks: tasks,
+            control: control_addr,
+            relay: relay_addr,
+            root: ca.der().to_vec(),
+            owner,
+        })
+    }
+
+    async fn access(&self, request: Access) -> io::Result<(network::Control, Reply)> {
+        network::open_control(
+            &self.control.ip().to_string(),
+            self.control.port(),
+            self.root.clone(),
+            request,
+        )
+        .await
+    }
+
+    async fn enroll(&self, id: &str, code: Secret, key: Secret) -> Result<Secret> {
+        let (_, Reply::Enrolled { token, .. }) = self
+            .access(Access::Enroll {
+                id: id.into(),
+                code,
+                public_key: key,
+                alias: id.into(),
+                platform: "Windows".into(),
+            })
+            .await?
+        else {
+            bail!("enrollment response missing")
+        };
+        Ok(token)
+    }
+
+    async fn connect(&self, id: &str, token: Secret, listen: bool) -> io::Result<network::Control> {
+        self.access(Access::Authenticate {
+            id: id.into(),
+            token,
+            listen,
+        })
+        .await
+        .map(|(socket, _)| socket)
+    }
+
+    async fn open_relay(
+        &self,
+        session: protocol::SessionId,
+        side: RelaySide,
+        ticket: Secret,
+    ) -> io::Result<TcpStream> {
+        network::open_relay(
+            &self.relay.ip().to_string(),
+            self.relay.port(),
+            session,
+            side,
+            ticket,
+        )
+        .await
+    }
+}
+
+async fn exercise(ip: IpAddr) -> Result<()> {
+    let f = Fixture::start(ip).await?;
+    assert!(f.connect("owner", [0; 32], false).await.is_err());
+    let owner_token = f.enroll("owner", f.owner, [1; 32]).await?;
+    assert!(f.enroll("reuse", f.owner, [2; 32]).await.is_err());
+    let mut owner = f.connect("owner", owner_token, false).await?;
+    let Reply::PairCode { code, .. } = network::call(
+        &mut owner,
+        Request::CreateCode {
+            roles: Roles {
+                admin: false,
+                control: false,
+                host: true,
+            },
+        },
+    )
+    .await?
+    else {
+        bail!("pair code response missing")
+    };
+    let host_token = f.enroll("host", code, [2; 32]).await?;
+    let mut host = f.connect("host", host_token, true).await?;
+    let Reply::Devices { devices } = network::call(&mut host, Request::Devices).await? else {
+        bail!("device list missing");
+    };
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, "host");
+    assert!(network::call(
+        &mut host,
+        Request::Connect {
+            target: "owner".into(),
+            kind: SessionKind::Desktop
+        }
+    )
+    .await
+    .is_err());
+
+    let udp = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+    let mut probe = [0; 20];
+    probe[1] = 1;
+    probe[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+    udp.send_to(&probe, f.control).await?;
+    let mut response = [0; 44];
+    assert!(
+        time::timeout(Duration::from_millis(50), udp.recv(&mut response))
+            .await
+            .is_err()
+    );
+
+    let Reply::Session {
+        session, peer_key, ..
+    } = network::call(
+        &mut owner,
+        Request::Connect {
+            target: "host".into(),
+            kind: SessionKind::Desktop,
+        },
+    )
+    .await?
+    else {
+        bail!("session response missing")
+    };
+    assert_eq!(peer_key, [2; 32]);
+    let Reply::Session {
+        session: invite,
+        peer_key,
+        ..
+    } = protocol::read(&mut host).await?
+    else {
+        bail!("host invite missing");
+    };
+    assert_eq!((invite, peer_key), (session, [1; 32]));
+    udp.send_to(&probe, f.control).await?;
+    let size = time::timeout(Duration::from_secs(1), udp.recv(&mut response)).await??;
+    assert_eq!(size, if ip.is_ipv4() { 32 } else { 44 });
+
+    protocol::write(
+        &mut owner,
+        &Request::Signal {
+            session,
+            ice: protocol::Ice::Offer("test-offer".into()),
+        },
+    )
+    .await?;
+    assert!(
+        matches!(protocol::read::<Reply>(&mut host).await?, Reply::Signal { session: id, .. } if id == session)
+    );
+
+    let Reply::Relay {
+        ticket: controller_ticket,
+        bitrate_mbps: 8,
+        ..
+    } = network::call(&mut owner, Request::UseRelay { session }).await?
+    else {
+        bail!("relay grant missing")
+    };
+    let Reply::Relay {
+        ticket: host_ticket,
+        ..
+    } = protocol::read(&mut host).await?
+    else {
+        bail!("host grant missing")
+    };
+    assert!(f
+        .open_relay(session, RelaySide::Host, controller_ticket)
+        .await
+        .is_err());
+    let (mut a, mut b) = tokio::try_join!(
+        f.open_relay(session, RelaySide::Controller, controller_ticket),
+        f.open_relay(session, RelaySide::Host, host_ticket),
+    )?;
+    assert!(f
+        .open_relay(session, RelaySide::Host, host_ticket)
+        .await
+        .is_err());
+    a.write_all(&[9, 40, 200, 0]).await?;
+    let mut data = [0; 4];
+    b.read_exact(&mut data).await?;
+    assert_eq!(data, [9, 40, 200, 0]);
+
+    let mut admin = f.connect("owner", owner_token, false).await?;
+    assert!(matches!(
+        network::call(&mut admin, Request::Revoke { id: "host".into() }).await?,
+        Reply::Saved
+    ));
+    assert!(
+        matches!(protocol::read::<Reply>(&mut owner).await?, Reply::Closed { session: id } if id == session)
+    );
+    assert_eq!(
+        time::timeout(Duration::from_secs(1), a.read(&mut data)).await??,
+        0
+    );
+    assert!(f.connect("host", host_token, true).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_rendezvous_and_relay_ipv4() -> Result<()> {
+    time::timeout(
+        Duration::from_secs(15),
+        exercise(Ipv4Addr::LOCALHOST.into()),
+    )
+    .await?
+}
+
+#[tokio::test]
+async fn authenticated_rendezvous_and_relay_ipv6() -> Result<()> {
+    time::timeout(
+        Duration::from_secs(15),
+        exercise(Ipv6Addr::LOCALHOST.into()),
+    )
+    .await?
+}
+
+#[test]
+fn paired_device_survives_server_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = store::Store::open(dir.path(), true)?;
+    let roles = Roles {
+        admin: true,
+        control: true,
+        host: true,
+    };
+    let code = store.create_code(roles)?;
+    let mut hub = Hub::new(store, None, 8);
+    let access = || Access::Enroll {
+        code,
+        id: "owner".into(),
+        public_key: [1; 32],
+        alias: "Test device".into(),
+        platform: "Windows".into(),
+    };
+    let Reply::Enrolled { token, .. } = hub.enroll(access())? else {
+        bail!("enrollment reply missing")
+    };
+    drop(hub);
+
+    let store = store::Store::open(dir.path(), false)?;
+    let mut hub = Hub::new(store, None, 8);
+    assert!(matches!(hub.enroll(access()), Err(Rejection::Unauthorized)));
+    let (id, actual_roles) = hub.authenticate(
+        Access::Authenticate {
+            id: "owner".into(),
+            token,
+            listen: true,
+        },
+        mpsc::channel(2).0,
+        watch::channel(true).0,
+        Ipv4Addr::LOCALHOST.into(),
+    )?;
+    assert_eq!(roles, actual_roles);
+    let Work::Reply(Reply::Devices { devices }) = hub.request(id, Request::Devices)? else {
+        bail!("saved device list missing");
+    };
+    assert_eq!(devices[0].alias, "Test device");
+    assert!(devices[0].online);
+    Ok(())
+}
