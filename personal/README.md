@@ -38,3 +38,4 @@
 - `libs/base/protos/message.proto`、`src/server/video_qos.rs` 和 `src/server/video_service.rs` 接入个人版帧率范围和码率上限。`src/virtual_display_manager.rs` 管理副屏的独立索引，普通创建菜单及驱动容量沿用上游。
 - `src/common.rs`、`src/flutter.rs`、`src/flutter_ffi.rs` 和 `src/lib.rs` 接入个人版名称、设备管理和网络入口。Android 的 `MainApplication.kt` 及 `libs/scrap/src/android/ffi.rs` 负责系统密钥库。桌面和移动端首页、移动远控菜单以及会话画质控件添加个人版入口，`flutter/lib/web/bridge.dart` 为共享画质面板提供模式查询。
 - `Cargo.toml`、`Cargo.lock`、`build.py`、`flutter/ndk_arm64.sh`、Android 的 `build.gradle` 和 Flutter 构建工作流接入独立构建和安装包标识。
+- `build.rs` 在 Windows 主机上按编译目标选择构建步骤，使 Android 交叉构建只编译适用的原生代码。

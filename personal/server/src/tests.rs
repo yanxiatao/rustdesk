@@ -233,14 +233,63 @@ async fn exercise(ip: IpAddr) -> Result<()> {
     b.read_exact(&mut data).await?;
     assert_eq!(data, [9, 40, 200, 0]);
 
+    let Reply::Session { session: files, .. } = network::call(
+        &mut owner,
+        Request::Connect {
+            target: "host".into(),
+            kind: SessionKind::Files,
+        },
+    )
+    .await?
+    else {
+        bail!("file session response missing")
+    };
+    assert!(
+        matches!(protocol::read::<Reply>(&mut host).await?, Reply::Session { session, .. } if session == files)
+    );
+    let Reply::Relay { ticket: send, .. } =
+        network::call(&mut owner, Request::UseRelay { session: files }).await?
+    else {
+        bail!("file relay grant missing")
+    };
+    let Reply::Relay {
+        ticket: receive, ..
+    } = protocol::read(&mut host).await?
+    else {
+        bail!("host file relay grant missing")
+    };
+    let (mut file_sender, mut file_receiver) = tokio::try_join!(
+        f.open_relay(files, RelaySide::Controller, send),
+        f.open_relay(files, RelaySide::Host, receive),
+    )?;
+    let video = vec![45; 256 * 1024];
+    let file = vec![59; 256 * 1024];
+    let mut received_video = vec![0; video.len()];
+    let mut received_file = vec![0; file.len()];
+    let start = Instant::now();
+    tokio::try_join!(
+        a.write_all(&video),
+        b.read_exact(&mut received_video),
+        file_sender.write_all(&file),
+        file_receiver.read_exact(&mut received_file),
+    )?;
+    assert_eq!(video, received_video);
+    assert_eq!(file, received_file);
+    assert!(start.elapsed() >= Duration::from_millis(430));
+
     let mut admin = f.connect("owner", owner_token, false).await?;
     assert!(matches!(
         network::call(&mut admin, Request::Revoke { id: "host".into() }).await?,
         Reply::Saved
     ));
-    assert!(
-        matches!(protocol::read::<Reply>(&mut owner).await?, Reply::Closed { session: id } if id == session)
-    );
+    let mut closed = Vec::new();
+    for _ in 0..2 {
+        let Reply::Closed { session } = protocol::read(&mut owner).await? else {
+            bail!("revocation did not close session")
+        };
+        closed.push(session);
+    }
+    assert!(closed.contains(&session) && closed.contains(&files));
     assert_eq!(
         time::timeout(Duration::from_secs(1), a.read(&mut data)).await??,
         0
