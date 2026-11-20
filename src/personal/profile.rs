@@ -1,0 +1,164 @@
+use super::{protocol, Access, Profile, Reply};
+use hbb_common::{anyhow::Context, config::Config, ResultType};
+
+const OPTION: &str = "personal-server-profile";
+
+#[derive(serde::Deserialize)]
+pub struct Enrollment {
+    pub host: String,
+    pub control_port: Option<u16>,
+    pub relay_port: Option<u16>,
+    pub ca_der: String,
+    pub code: String,
+    pub alias: String,
+}
+
+pub fn current() -> ResultType<Option<Profile>> {
+    let option = Config::get_option(OPTION);
+    if option.is_empty() {
+        return Ok(None);
+    }
+    let bytes = crate::decode64(&option).context("invalid personal profile storage")?;
+    let bytes = protect(&bytes, false)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+pub async fn enroll(input: Enrollment) -> ResultType<()> {
+    if current()?.is_some() {
+        hbb_common::bail!("Remove the existing personal profile before pairing again");
+    }
+    let platform = if cfg!(windows) { "Windows" } else { "Android" };
+    let id = Config::get_id();
+    let code = hex::decode(input.code.trim())?
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("Invalid pairing code"))?;
+    let public_key = Config::get_key_pair()
+        .1
+        .try_into()
+        .map_err(|_| hbb_common::anyhow::anyhow!("Invalid device public key"))?;
+    let ca_der = crate::decode64(input.ca_der.trim())?;
+    let control_port = input.control_port.unwrap_or(protocol::CONTROL_PORT);
+    let relay_port = input.relay_port.unwrap_or(protocol::RELAY_PORT);
+    let host = input
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let (_, reply) = protocol::network::open_control(
+        &host,
+        control_port,
+        ca_der.clone(),
+        Access::Enroll {
+            id: id.clone(),
+            code,
+            public_key,
+            alias: input.alias,
+            platform: platform.to_owned(),
+        },
+    )
+    .await?;
+    let Reply::Enrolled { token, .. } = reply else {
+        hbb_common::bail!("Unexpected enrollment reply");
+    };
+    let config = Profile {
+        host,
+        control_port,
+        relay_port,
+        ca_der,
+        id,
+        token,
+    };
+    save(crate::encode64(protect(
+        &serde_json::to_vec(&config)?,
+        true,
+    )?))
+    .await
+}
+
+pub async fn forget() -> ResultType<()> {
+    save(String::new()).await
+}
+
+async fn save(value: String) -> ResultType<()> {
+    hbb_common::tokio::task::spawn_blocking(move || -> ResultType<()> {
+        #[cfg(windows)]
+        {
+            let mut options = crate::ipc::get_options();
+            if value.is_empty() {
+                options.remove(OPTION);
+            } else {
+                options.insert(OPTION.to_owned(), value.clone());
+            }
+            crate::ipc::set_options(options)?;
+        }
+        Config::set_option(OPTION.to_owned(), value);
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(windows)]
+fn protect(bytes: &[u8], seal: bool) -> ResultType<Vec<u8>> {
+    use std::{io, ptr, slice};
+    use winapi::um::{
+        dpapi::{
+            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE,
+            CRYPTPROTECT_UI_FORBIDDEN,
+        },
+        winbase::LocalFree,
+        wincrypt::DATA_BLOB,
+    };
+    let mut source = DATA_BLOB {
+        cbData: u32::try_from(bytes.len())?,
+        pbData: bytes.as_ptr() as *mut _,
+    };
+    let mut output = DATA_BLOB {
+        cbData: 0,
+        pbData: ptr::null_mut(),
+    };
+    let result = unsafe {
+        if seal {
+            CryptProtectData(
+                &mut source,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &mut source,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error())
+            .context("Windows DPAPI failed to protect the personal profile");
+    }
+    let bytes = unsafe {
+        let bytes = slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        bytes
+    };
+    Ok(bytes)
+}
+
+#[cfg(target_os = "android")]
+fn protect(bytes: &[u8], seal: bool) -> ResultType<Vec<u8>> {
+    let value = scrap::android::ffi::personal_credential(&crate::encode64(bytes), seal)?;
+    Ok(crate::decode64(&value)?)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn protect(_bytes: &[u8], _seal: bool) -> ResultType<Vec<u8>> {
+    hbb_common::bail!("Personal client credentials are supported on Windows and Android")
+}

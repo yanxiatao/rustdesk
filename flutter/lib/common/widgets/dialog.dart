@@ -1897,7 +1897,7 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   initFps = fpsOption == null
       ? kDefaultFps
       : double.tryParse(fpsOption) ?? kDefaultFps;
-  if (initFps < kMinFps || initFps > kMaxFps) {
+  if (initFps < kMinFps || initFps > sessionMaxFps) {
     initFps = kDefaultFps;
   }
 

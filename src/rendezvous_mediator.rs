@@ -46,6 +46,8 @@ fn connection_meta(
     ConnectionMeta {
         control_permissions,
         controlled_context,
+        #[cfg(feature = "personal")]
+        personal: None,
     }
 }
 
@@ -310,6 +312,18 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
+        #[cfg(feature = "personal")]
+        {
+            scrap::codec::test_av1();
+            crate::personal::run_host(new_server()).await;
+            return;
+        }
+        #[cfg(not(feature = "personal"))]
+        Self::start_upstream().await;
+    }
+
+    #[cfg(not(feature = "personal"))]
+    async fn start_upstream() {
         crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {

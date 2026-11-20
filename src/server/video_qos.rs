@@ -50,7 +50,7 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = if cfg!(feature = "personal") { 144 } else { 120 };
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -262,6 +262,8 @@ impl UserDelay {
 struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
+    #[cfg(feature = "personal")]
+    personal_bitrate_kbps: Option<u32>,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
     record: bool,
@@ -320,6 +322,21 @@ impl Default for VideoQoS {
 
 // Clock; tests drive a virtual clock so timing is deterministic.
 impl VideoQoS {
+    #[cfg(feature = "personal")]
+    pub fn personal_bitrate_limit(&mut self, id: i32, limit: Option<u32>) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.personal_bitrate_kbps = limit;
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn personal_ratio_cap(&self, width: u32, height: u32) -> Option<f32> {
+        let limit = self.users.values().filter_map(|user| user.personal_bitrate_kbps).min()?;
+        let base = scrap::codec::base_bitrate(width, height).max(1) as f32;
+        let encoder_headroom = if cfg!(target_os = "android") { 5.0 } else { 2.0 };
+        Some(limit as f32 / (base * encoder_headroom * self.displays.len().max(1) as f32))
+    }
+
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.test_now {

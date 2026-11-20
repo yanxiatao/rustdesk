@@ -2765,6 +2765,16 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    if key == "personal-mode" {
+        return cfg!(feature = "personal").to_string();
+    }
+    #[cfg(feature = "personal")]
+    if let Some(request) = key.strip_prefix("personal-request:") {
+        return match crate::personal::ui_request(request.to_owned()) {
+            Ok(result) => result,
+            Err(err) => serde_json::json!({ "error": err.to_string() }).to_string(),
+        };
+    }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
@@ -2834,6 +2844,9 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    if key.starts_with("personal-request:") {
+        return SyncReturn(serde_json::json!({ "error": "Use the asynchronous personal request interface" }).to_string());
+    }
     if let Some(args) = key.strip_prefix("resolve-api-server:") {
         let response = match serde_json::from_str::<(String, String)>(args) {
             Ok((api, custom)) => serde_json::json!({"url": crate::get_api_server(api, custom)}),

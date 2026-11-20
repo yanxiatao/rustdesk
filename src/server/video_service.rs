@@ -756,6 +756,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut send_counter,
             &mut second_instant,
             &sp.name(),
+            #[cfg(feature = "personal")]
+            (capture_width as u32, capture_height as u32),
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
@@ -1470,11 +1472,17 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
+    #[cfg(feature = "personal")]
+    dimensions: (u32, u32),
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
+    let desired = video_qos.ratio();
+    #[cfg(feature = "personal")]
+    let desired = video_qos.personal_ratio_cap(dimensions.0, dimensions.1)
+        .map_or(desired, |cap| desired.min(cap));
+    if *ratio != desired {
+        *ratio = desired;
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());

@@ -2384,11 +2384,21 @@ pub(super) mod async_tasks {
 
     #[allow(dead_code)]
     pub fn stop_flutter_async_runner() {
+        #[cfg(feature = "personal")]
+        crate::personal::stop_commands();
         let _ = TX_QUERY_ONLINES.lock().unwrap().take();
     }
 
     #[tokio::main(flavor = "current_thread")]
     async fn start_flutter_async_runner_() {
+        #[cfg(feature = "personal")]
+        crate::personal::run_commands().await;
+        #[cfg(not(feature = "personal"))]
+        run_online_queries().await;
+    }
+
+    #[cfg(not(feature = "personal"))]
+    async fn run_online_queries() {
         // Only one task is allowed to run at the same time.
         let (tx_onlines, rx_onlines) = sync_channel::<Vec<String>>(1);
         TX_QUERY_ONLINES.lock().unwrap().replace(tx_onlines);
@@ -2407,6 +2417,9 @@ pub(super) mod async_tasks {
     }
 
     pub fn query_onlines(ids: Vec<String>) -> ResultType<()> {
+        if cfg!(feature = "personal") {
+            return Ok(());
+        }
         if let Some(tx) = TX_QUERY_ONLINES.lock().unwrap().as_ref() {
             // Ignore if the channel is full.
             let _ = tx.try_send(ids)?;
@@ -2416,6 +2429,7 @@ pub(super) mod async_tasks {
         Ok(())
     }
 
+    #[cfg(not(feature = "personal"))]
     fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
         let data = HashMap::from([
             ("name", "callback_query_onlines".to_owned()),

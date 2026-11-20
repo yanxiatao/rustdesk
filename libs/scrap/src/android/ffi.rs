@@ -534,3 +534,32 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
     }
     Ok(result?)
 }
+
+pub fn personal_credential(value: &str, seal: bool) -> hbb_common::ResultType<String> {
+    use hbb_common::anyhow::Context;
+
+    let context = APPLICATION_CONTEXT
+        .read()
+        .unwrap()
+        .clone()
+        .context("Android application context is unavailable")?;
+    let vm = JVM.read().unwrap();
+    let vm = vm.as_ref().context("Android VM is unavailable")?;
+    let mut env = vm.attach_current_thread_as_daemon()?;
+    let result = env.with_local_frame(4, |env| -> JniResult<String> {
+        let value = env.new_string(value)?;
+        let result = env.call_method(
+            &context,
+            "rustPersonalCredential",
+            "(Ljava/lang/String;Z)Ljava/lang/String;",
+            &[JValue::Object(&JObject::from(value)), JValue::Bool(seal.into())],
+        )?.l()?;
+        let result = JString::from(result);
+        let value = env.get_string(&result)?;
+        Ok(value.into())
+    });
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result.context("Android Keystore failed to protect the personal profile")
+}

@@ -702,6 +702,9 @@ impl Drop for CheckTestNatType {
 }
 
 pub fn test_nat_type() {
+    if cfg!(feature = "personal") {
+        return;
+    }
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -879,6 +882,9 @@ async fn test_rendezvous_server_() {
 }
 
 pub fn test_rendezvous_server() {
+    if cfg!(feature = "personal") {
+        return;
+    }
     std::thread::spawn(test_rendezvous_server_);
 }
 
@@ -1277,6 +1283,9 @@ pub fn get_custom_rendezvous_server(custom: String) -> String {
 
 #[inline]
 pub fn get_api_server(api: String, custom: String) -> String {
+    if cfg!(feature = "personal") {
+        return String::new();
+    }
     if Config::no_register_device() {
         return "".to_owned();
     }
@@ -2466,6 +2475,9 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
 
 #[inline]
 pub fn using_public_server() -> bool {
+    if cfg!(feature = "personal") {
+        return false;
+    }
     crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
 }
 
@@ -2516,6 +2528,17 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    #[cfg(feature = "personal")]
+    {
+        *config::APP_NAME.write().unwrap() = "RustDeskPersonal".to_owned();
+        return;
+    }
+    #[cfg(not(feature = "personal"))]
+    load_custom_client_file();
+}
+
+#[cfg(not(feature = "personal"))]
+fn load_custom_client_file() {
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

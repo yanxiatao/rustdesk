@@ -7134,6 +7134,7 @@ dependencies = [
  "ringbuf",
  "rubato",
  "rust-pulsectl",
+ "rustdesk-personal-protocol",
  "samplerate",
  "sciter-rs",
  "scrap",
@@ -7174,6 +7175,17 @@ dependencies = [
  "xkbcommon-dl",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "rustdesk-personal-protocol"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde 1.0.228",
+ "serde_json 1.0.118",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

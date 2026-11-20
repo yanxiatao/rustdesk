@@ -335,6 +335,51 @@ pub mod rustdesk_idd {
         Ok(())
     }
 
+    #[cfg(feature = "personal")]
+    pub struct ExtensionDisplay {
+        index: u32,
+        name: String,
+    }
+
+    #[cfg(feature = "personal")]
+    impl ExtensionDisplay {
+        pub fn create() -> ResultType<Self> {
+            let modes = vec![vec![virtual_display::MonitorMode { width: 1920, height: 1080, sync: 60 }]];
+            let index = plug_in_peer_request(modes)?.into_iter().next()
+                .ok_or_else(|| hbb_common::anyhow::anyhow!("The indexed driver has no available virtual display"))?;
+            let name = VIRTUAL_DISPLAY_MANAGER.lock().unwrap().peer_index_name
+                .get(&index).cloned().unwrap_or_default();
+            let display = Self { index, name };
+            if display.name.is_empty() {
+                bail!("The extension display was not enumerated by Windows");
+            }
+            Ok(display)
+        }
+
+        pub fn matches(&self, name: &str) -> bool {
+            windows::is_device_name(&self.name, name)
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    impl Drop for ExtensionDisplay {
+        fn drop(&mut self) {
+            let index = self.index;
+            let remove = move || {
+                let mut manager = VIRTUAL_DISPLAY_MANAGER.lock().unwrap();
+                if let Err(error) = virtual_display::plug_out_monitor(index) {
+                    log::error!("Failed to remove extension display {index}: {error}");
+                    return;
+                }
+                manager.peer_index_name.remove(&index);
+            };
+            match hbb_common::tokio::runtime::Handle::try_current() {
+                Ok(runtime) => { runtime.spawn_blocking(remove); }
+                Err(_) => remove(),
+            }
+        }
+    }
+
     pub fn is_virtual_display(name: &str) -> bool {
         let lock = VIRTUAL_DISPLAY_MANAGER.lock().unwrap();
         if let Some((_, device_name)) = &lock.headless_index_name {

@@ -204,7 +204,8 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, direct, pk, transport, stream_type), (feedback, rendezvous_server))) => {
+                let kcp = &transport.kcp;
                 self.handler
                     .connection_round_state
                     .lock()

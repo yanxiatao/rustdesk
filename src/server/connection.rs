@@ -372,6 +372,12 @@ pub struct Connection {
     port_forward_address: String,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
+    #[cfg(feature = "personal")]
+    personal_grant: Option<crate::personal::Grant>,
+    #[cfg(all(feature = "personal", windows))]
+    extension_display: Option<crate::virtual_display_manager::rustdesk_idd::ExtensionDisplay>,
+    #[cfg(all(feature = "personal", windows))]
+    personal_mute: Option<crate::personal::audio::MuteGuard>,
     // The place among the unauthorized connections; given back at authorization.
     unauthorized_id: Option<UnauthorizedID>,
     require_2fa: Option<totp_rs::TOTP>,
@@ -541,11 +547,25 @@ impl Connection {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            #[cfg(feature = "personal")]
+            personal,
         } = meta;
+        #[cfg(feature = "personal")]
+        let (personal_grant, mut personal_close) = match personal {
+            Some((grant, lease)) => (Some(grant), Some(lease)),
+            None => (None, None),
+        };
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
         let _raii_id = raii::ConnectionID::new(id);
+        #[cfg(feature = "personal")]
+        if let Some(grant) = &personal_grant {
+            if matches!(grant.kind, rustdesk_personal_protocol::SessionKind::Desktop
+                | rustdesk_personal_protocol::SessionKind::ExtendedDisplay) {
+                video_service::VIDEO_QOS.lock().unwrap().personal_bitrate_limit(id, grant.relay_bitrate_kbps);
+            }
+        }
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();
@@ -596,6 +616,12 @@ impl Connection {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(feature = "personal")]
+            personal_grant,
+            #[cfg(all(feature = "personal", windows))]
+            extension_display: None,
+            #[cfg(all(feature = "personal", windows))]
+            personal_mute: None,
             unauthorized_id: Some(unauthorized),
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
             clipboard: Self::permission(keys::OPTION_ENABLE_CLIPBOARD, &control_permissions),
@@ -758,9 +784,23 @@ impl Connection {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
+                _ = async {
+                    #[cfg(feature = "personal")]
+                    if let Some(close) = &mut personal_close {
+                        let _ = close.wait_for(|closed| *closed).await;
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                } => {
+                    conn.on_close("Personal server ended the session", true).await;
+                    break;
+                }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            if conn.requires_personal_password() {
+                                continue;
+                            }
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
@@ -1938,7 +1978,50 @@ impl Connection {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(all(feature = "personal", windows))]
+        if self.personal_grant.as_ref().is_some_and(|grant|
+            grant.kind == rustdesk_personal_protocol::SessionKind::ExtendedDisplay)
+        {
+            if !crate::virtual_display_manager::is_virtual_display_supported() {
+                self.send_login_error("Windows does not support an extension display").await;
+                return false;
+            }
+            let display = tokio::task::spawn_blocking(
+                crate::virtual_display_manager::rustdesk_idd::ExtensionDisplay::create,
+            ).await;
+            match display {
+                Ok(Ok(display)) => self.extension_display = Some(display),
+                Ok(Err(err)) => {
+                    self.send_login_error(&format!("Extension display failed: {err}")).await;
+                    return false;
+                }
+                Err(err) => {
+                    log::error!("Extension display worker failed: {err}");
+                    self.send_login_error("Extension display worker failed").await;
+                    return false;
+                }
+            }
+        }
         self.lr.trusted_device_v2_token.clear();
+        #[cfg(all(feature = "personal", windows))]
+        if self.personal_grant.as_ref().is_some_and(|grant| matches!(
+            grant.kind,
+            rustdesk_personal_protocol::SessionKind::Desktop
+                | rustdesk_personal_protocol::SessionKind::ExtendedDisplay
+        )) && Config::get_option("personal-mute-on-session") == "Y" {
+            match tokio::task::spawn_blocking(crate::personal::audio::MuteGuard::start).await {
+                Ok(Ok(guard)) => self.personal_mute = Some(guard),
+                Ok(Err(err)) => {
+                    log::error!("Personal session audio mute failed: {err:#}");
+                    self.send_login_error("The controlled device could not mute its speakers").await;
+                    return false;
+                }
+                Err(err) => {
+                    log::error!("Personal session audio worker failed: {err}");
+                    return false;
+                }
+            }
+        }
         self.authorized = true;
         self.unauthorized_id = None;
         // One-time means gone once it has let a peer in, not once that peer
@@ -1966,6 +2049,12 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
+        #[cfg(all(feature = "personal", windows))]
+        if self.extension_display.is_some() {
+            if let Some(session) = self.authed_conn_id.as_mut() {
+                session.keep_other_virtual_displays();
+            }
+        }
         self.session_last_recv_time = SESSIONS
             .lock()
             .unwrap()
@@ -2185,6 +2274,17 @@ impl Connection {
                     res.set_error(format!("{}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
+                    #[cfg(all(feature = "personal", windows))]
+                    let primary_display_idx = match self.extension_display.as_ref() {
+                        Some(extension) => match displays.iter().position(|display| extension.matches(&display.name)) {
+                            Some(index) => index,
+                            None => {
+                                self.send_login_error("Extension display is no longer available").await;
+                                return false;
+                            }
+                        },
+                        None => primary_display_idx,
+                    };
                     // For compatibility with old versions, we need to send the displays to the peer.
                     // But the displays may be updated later, before creating the video capturer.
                     #[cfg(target_os = "macos")]
@@ -2939,6 +3039,13 @@ impl Connection {
         }
         // After handling CloseReason messages, proceed to process other message types
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
+            #[cfg(feature = "personal")]
+            if let Some(grant) = &self.personal_grant {
+                if !grant.permits_login(&lr) {
+                    self.send_login_error("Login does not match the authenticated personal session").await;
+                    return false;
+                }
+            }
             if !self.check_login_scope(&lr).await {
                 return false;
             }
@@ -3074,8 +3181,9 @@ impl Connection {
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
 
-            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
-                || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
+            if !self.requires_personal_password()
+                && ((password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
+                    || password::approve_mode() == ApproveMode::Both && !password::has_valid_password())
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
@@ -3092,14 +3200,14 @@ impl Connection {
                         .await;
                 }
                 return true;
-            } else if self.is_recent_session(false) {
+            } else if !self.requires_personal_password() && self.is_recent_session(false) {
                 if !self.send_logon_response_and_keep_alive().await {
                     return false;
                 }
                 self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);
             } else if lr.password.is_empty() {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
+                if !self.requires_personal_password() && should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
                     if let Some(keep_alive) = self.prepare_terminal_login_for_authorization().await
                     {
                         return keep_alive;
@@ -3180,6 +3288,10 @@ impl Connection {
                 }
             }
         } else if let Some(message::Union::SwitchSidesResponse(_s)) = msg.union {
+            if self.requires_personal_password() {
+                self.send_login_error("Personal sessions require the controlled device password").await;
+                return false;
+            }
             #[cfg(feature = "flutter")]
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(lr) = _s.lr.clone().take() {
@@ -4180,6 +4292,15 @@ impl Connection {
         true
     }
 
+    fn requires_personal_password(&self) -> bool {
+        #[cfg(feature = "personal")]
+        {
+            self.personal_grant.is_some()
+        }
+        #[cfg(not(feature = "personal"))]
+        false
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn fill_terminal_user_token(
         &mut self,
@@ -4971,6 +5092,14 @@ impl Connection {
 
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
+        #[cfg(feature = "personal")]
+        if let Some(grant) = self.personal_grant.as_ref().filter(|_| o.personal_bitrate_kbps != 0) {
+            let limit = match (grant.relay_bitrate_kbps, o.personal_bitrate_kbps) {
+                (Some(relay), setting) => Some(relay.min(setting)),
+                (None, setting) => Some(setting.min(500_000)),
+            };
+            video_service::VIDEO_QOS.lock().unwrap().personal_bitrate_limit(self.inner.id(), limit);
+        }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
             if let ImageQuality::NotSet = q {
@@ -7032,7 +7161,11 @@ mod raii {
         }
     }
 
-    pub struct AuthedConnID(i32, AuthConnType);
+    pub struct AuthedConnID(
+        i32,
+        AuthConnType,
+        #[cfg(all(feature = "personal", windows))] bool,
+    );
 
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
@@ -7079,7 +7212,17 @@ mod raii {
                     .unwrap()
                     .on_connection_open(conn_id);
             }
-            Self(conn_id, conn_type)
+            Self(
+                conn_id,
+                conn_type,
+                #[cfg(all(feature = "personal", windows))]
+                false,
+            )
+        }
+
+        #[cfg(all(feature = "personal", windows))]
+        pub(super) fn keep_other_virtual_displays(&mut self) {
+            self.2 = true;
         }
 
         fn check_wake_lock() {
@@ -7218,8 +7361,12 @@ mod raii {
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "personal")))]
                 let _ = virtual_display_manager::reset_all();
+                #[cfg(all(windows, feature = "personal"))]
+                if !self.2 {
+                    let _ = virtual_display_manager::reset_all();
+                }
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();

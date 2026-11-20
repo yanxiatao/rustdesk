@@ -100,7 +100,7 @@ pub async fn listen(
                 // tunnel, or probes for one on its first accept. Everything
                 // else, the setting off or a peer without the feature, is the
                 // raw pipe below, as it always was.
-                let claim = if lc.read().unwrap().port_forward_mux { tunnel.claim() } else { Claim::Legacy };
+                let claim = if cfg!(feature = "personal") || lc.read().unwrap().port_forward_mux { tunnel.claim() } else { Claim::Legacy };
                 match claim {
                     Claim::Muxed(handle) => {
                         if let Err(e) = handle.open(&remote_host, remote_port, forward, Vec::new()) {
@@ -169,7 +169,10 @@ async fn connect_and_login(
     close_port_forward: &mut bool,
     remote_host: &str,
     remote_port: i32,
-) -> ResultType<Option<(Stream, Option<crate::kcp_stream::KcpStream>)>> {
+) -> ResultType<Option<(Stream, ConnectionTransport)>> {
+    if cfg!(feature = "personal") {
+        bail!("Personal port forwarding requires an encrypted multiplexed session");
+    }
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
@@ -375,7 +378,7 @@ async fn establish_tunnel(
     let mut close_port_forward = false;
     match connect_and_login_mux(id, password, ui_receiver, interface.clone(), &mut forward, key, token, is_rdp, &mut close_port_forward, remote_host, remote_port).await {
         Ok(Some(outcome)) if outcome.mux => {
-            let handle = tunnel.set_muxed(outcome.stream, outcome.kcp, interface.clone());
+            let handle = tunnel.set_muxed(outcome.stream, outcome.transport, interface.clone());
             if !outcome.local_eof {
                 let (socket, prebuf) = take_socket(forward, outcome.prebuf);
                 if let Err(e) = handle.open(remote_host, remote_port, socket, prebuf) {
@@ -384,6 +387,11 @@ async fn establish_tunnel(
             }
         }
         Ok(Some(outcome)) => {
+            if cfg!(feature = "personal") {
+                tunnel.set_failed();
+                interface.on_establish_connection_error("Peer does not support encrypted port forwarding".to_owned());
+                return false;
+            }
             tunnel.set_legacy();
             if outcome.local_eof {
                 log::debug!("legacy peer and local {:?} already gone", addr);
@@ -526,7 +534,7 @@ async fn connect_and_login_mux(
     }
     Ok(Some(LoginOutcome {
         stream,
-        kcp,
+        transport: kcp,
         mux,
         prebuf: buffer,
         local_eof,
@@ -542,7 +550,7 @@ fn run_legacy(
 ) {
     let mut stream = outcome.stream;
     let prebuf = outcome.prebuf;
-    let kcp = outcome.kcp;
+    let kcp = outcome.transport;
     tokio::spawn(async move {
         let _kcp = kcp;
         stream.set_raw();
@@ -559,7 +567,7 @@ fn run_legacy(
 struct LoginOutcome {
     stream: Stream,
     // Drives a KCP stream's UDP I/O; dropping it kills the stream.
-    kcp: Option<crate::kcp_stream::KcpStream>,
+    transport: ConnectionTransport,
     mux: bool,
     prebuf: Vec<u8>,
     local_eof: bool,

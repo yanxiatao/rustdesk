@@ -474,7 +474,7 @@ mod tunnel {
             }
         }
 
-        pub fn set_muxed(&self, mut stream: Stream, kcp: Option<crate::kcp_stream::KcpStream>, interface: impl Interface) -> Arc<TunnelHandle> {
+        pub fn set_muxed(&self, mut stream: Stream, transport: impl Into<crate::client::ConnectionTransport>, interface: impl Interface) -> Arc<TunnelHandle> {
             cap_packet_size(&mut stream);
             let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_FRAMES);
             let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -492,7 +492,7 @@ mod tunnel {
             self.state.send_replace(TunnelState::Muxed(handle.clone()));
             tokio::spawn(tunnel_loop(
                 stream,
-                kcp,
+                transport.into(),
                 handle.clone(),
                 data_rx,
                 control_rx,
@@ -698,7 +698,7 @@ mod tunnel {
     async fn tunnel_loop(
         mut stream: Stream,
         // Drives a KCP stream's UDP I/O; dropping it kills the stream.
-        kcp: Option<crate::kcp_stream::KcpStream>,
+        transport: crate::client::ConnectionTransport,
         handle: Arc<TunnelHandle>,
         mut data_rx: mpsc::Receiver<Message>,
         mut control_rx: mpsc::UnboundedReceiver<Message>,
@@ -742,7 +742,7 @@ mod tunnel {
                     }
                 }
                 _ = lifetime.changed() => {
-                    if kcp.is_some() {
+                    if transport.kcp.is_some() {
                         send_kcp_close_reason(&mut stream).await;
                     }
                     break "window closed".to_owned()

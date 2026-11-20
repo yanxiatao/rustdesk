@@ -1934,6 +1934,7 @@ class RustdeskImpl {
   }
 
   String mainGetCommonSync({required String key, dynamic hint}) {
+    if (key == 'personal-mode') return 'false';
     const prefix = 'resolve-api-server:';
     if (key.startsWith(prefix)) {
       return js.context

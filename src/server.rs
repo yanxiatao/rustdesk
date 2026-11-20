@@ -90,6 +90,8 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
+    #[cfg(feature = "personal")]
+    pub personal: Option<(crate::personal::Grant, tokio::sync::watch::Receiver<bool>)>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -256,6 +258,29 @@ pub async fn create_tcp_connection(
         unauthorized,
     )
     .await;
+    Ok(())
+}
+
+#[cfg(feature = "personal")]
+pub(crate) async fn accept_personal_connection(
+    server: ServerPtr,
+    mut stream: Stream,
+    addr: SocketAddr,
+    grant: crate::personal::Grant,
+    closed: tokio::sync::watch::Receiver<bool>,
+) -> ResultType<()> {
+    if !stream.is_secured() {
+        bail!("Personal connections require authenticated encryption");
+    }
+    let id = server.write().unwrap().get_new_id();
+    let Some(unauthorized) = admit_unauthorized(id, addr.ip()) else {
+        bail!("too many unauthenticated personal sessions");
+    };
+    stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
+    Connection::start(addr, stream, id, Arc::downgrade(&server), ConnectionMeta {
+        personal: Some((grant, closed)),
+        ..Default::default()
+    }, unauthorized).await;
     Ok(())
 }
 

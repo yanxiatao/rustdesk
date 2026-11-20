@@ -367,6 +367,22 @@ fn tcp_punch_allowed() -> bool {
             || crate::get_webrtc_enabled())
 }
 
+pub struct ConnectionTransport {
+    pub kcp: Option<KcpStream>,
+    #[cfg(feature = "personal")]
+    _personal: Option<crate::personal::Lease>,
+}
+
+impl From<Option<KcpStream>> for ConnectionTransport {
+    fn from(kcp: Option<KcpStream>) -> Self {
+        Self {
+            kcp,
+            #[cfg(feature = "personal")]
+            _personal: None,
+        }
+    }
+}
+
 impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
@@ -382,7 +398,7 @@ impl Client {
             Stream,
             bool,
             Option<Vec<u8>>,
-            Option<KcpStream>,
+            ConnectionTransport,
             &'static str,
         ),
         (i32, String),
@@ -390,6 +406,26 @@ impl Client {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
+        #[cfg(feature = "personal")]
+        {
+            let kind = match conn_type {
+                ConnType::DEFAULT_CONN if interface.get_lch().read().unwrap().get_login_method() == "personal-extension" =>
+                    rustdesk_personal_protocol::SessionKind::ExtendedDisplay,
+                ConnType::DEFAULT_CONN => rustdesk_personal_protocol::SessionKind::Desktop,
+                ConnType::FILE_TRANSFER => rustdesk_personal_protocol::SessionKind::Files,
+                ConnType::TERMINAL => rustdesk_personal_protocol::SessionKind::Terminal,
+                ConnType::PORT_FORWARD | ConnType::RDP => rustdesk_personal_protocol::SessionKind::Tunnel,
+                _ => bail!("Connection type is unavailable in personal mode"),
+            };
+            if config::is_incoming_only() {
+                bail!("Incoming only mode");
+            }
+            let (stream, direct, public_key, lease) = crate::personal::dial(peer, kind, interface.is_policy_relay()).await?;
+            let transport = ConnectionTransport { kcp: None, _personal: Some(lease) };
+            let label = if direct { "WebRTC" } else { "Personal relay" };
+            return Ok(((stream, direct, Some(public_key), transport, label), (0, String::new())));
+        }
+        #[cfg(not(feature = "personal"))]
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
             Err(err) => {
                 let err_str = err.to_string();
@@ -410,7 +446,8 @@ impl Client {
                         interface.get_lch().write().unwrap().set_direct_failure(n);
                     }
                 }
-                Ok((x.0, x.1))
+                let (stream, direct, key, kcp, label) = x.0;
+                Ok(((stream, direct, key, kcp.into(), label), x.1))
             }
         }
     }
@@ -3380,6 +3417,10 @@ impl LoginConfigHandler {
             }
         }
         let q = self.image_quality.clone();
+        #[cfg(feature = "personal")]
+        if let Some(bitrate) = self.options.get("personal-bitrate-mbps").and_then(|value| value.parse::<u32>().ok()) {
+            msg.personal_bitrate_kbps = bitrate.min(500) * 1000;
+        }
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {

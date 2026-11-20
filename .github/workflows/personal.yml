@@ -1,0 +1,59 @@
+name: RustDesk 个人版
+
+on:
+  push:
+    branches: ["codex/personal"]
+    paths:
+      - "personal/**"
+      - "src/**"
+      - "flutter/**"
+      - "libs/**"
+      - "Cargo.*"
+      - "build.py"
+      - ".github/workflows/personal.yml"
+      - ".github/workflows/flutter-build.yml"
+  pull_request:
+    branches: ["codex/personal"]
+    paths:
+      - "personal/**"
+      - ".github/workflows/personal.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: 验证 IPv4 和 IPv6 配对与中继
+        run: cargo test --manifest-path personal/Cargo.toml --locked --workspace
+      - name: 构建 ARM64 musl 服务端
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          rustup target add aarch64-unknown-linux-musl
+          export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
+          export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld"
+          cargo build --manifest-path personal/Cargo.toml --locked --release --target aarch64-unknown-linux-musl -p rustdesk-personal-server
+          mkdir -p personal-output
+          cp personal/target/aarch64-unknown-linux-musl/release/rustdesk-personal-server personal-output/
+          cp -r personal/openwrt personal/README.md LICENCE personal-output/
+          readelf -h -l personal-output/rustdesk-personal-server
+          if readelf -l personal-output/rustdesk-personal-server | grep -q INTERP; then exit 1; fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-personal-server-openwrt-arm64
+          path: personal-output/
+          if-no-files-found: error
+
+  clients:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: false
+      personal-client: true
+    secrets: inherit

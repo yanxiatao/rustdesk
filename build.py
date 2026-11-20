@@ -320,6 +320,8 @@ def get_features(args):
         features.append('vram')
     if args.flutter:
         features.append('flutter')
+    if windows and args.flutter and os.environ.get('RUSTDESK_PERSONAL_BUILD') == '1':
+        features.append('personal')
     if args.unix_file_copy_paste:
         features.append('unix-file-copy-paste')
     if args.drm:

@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../../common/widgets/personal_devices.dart';
+import '../../common/widgets/personal_shortcuts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
@@ -787,6 +789,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   List<TTextMenu> _getMobileActionMenus() {
+    if (isAndroid && personalMode && gFFI.ffiModel.pi.platform == kPeerPlatformWindows &&
+        gFFI.ffiModel.keyboard && !gFFI.ffiModel.viewOnly) {
+      return [
+        TTextMenu(
+          child: const Text('办公快捷键'),
+          onPressed: () => showPersonalOfficeShortcuts(context, widget.id, gFFI),
+        ),
+      ];
+    }
     if (gFFI.ffiModel.pi.platform != kPeerPlatformAndroid ||
         !gFFI.ffiModel.keyboard) {
       return [];

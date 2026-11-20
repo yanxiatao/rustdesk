@@ -5,6 +5,9 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
+import 'personal_devices.dart';
+
+double get sessionMaxFps => personalMode ? 144.0 : kMaxFps;
 
 customImageQualityWidget(
     {required double initQuality,
@@ -17,7 +20,8 @@ customImageQualityWidget(
       initQuality > (showMoreQuality ? kMaxMoreQuality : kMaxQuality)) {
     initQuality = kDefaultQuality;
   }
-  if (initFps < kMinFps || initFps > kMaxFps) {
+  final maxFps = sessionMaxFps;
+  if (initFps < kMinFps || initFps > maxFps) {
     initFps = kDefaultFps;
   }
   final qualityValue = initQuality.obs;
@@ -119,8 +123,8 @@ customImageQualityWidget(
                   child: Slider(
                     value: fpsValue.value,
                     min: kMinFps,
-                    max: kMaxFps,
-                    divisions: ((kMaxFps - kMinFps) / 5).round(),
+                    max: maxFps,
+                    divisions: ((maxFps - kMinFps) / 5).round(),
                     onChanged: setFps == null
                         ? null
                         : (double value) async {

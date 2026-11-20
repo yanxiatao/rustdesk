@@ -5,25 +5,31 @@ pub(super) enum LoginMethod {
     #[default]
     Automatic,
     RequestApproval,
+    #[cfg(feature = "personal")]
+    ExtendedDisplay,
 }
 
 impl LoginConfigHandler {
     pub(crate) fn set_login_method(&mut self, method: &str) -> bool {
         self.login_method = match method {
             "request-approval" => LoginMethod::RequestApproval,
+            #[cfg(feature = "personal")]
+            "personal-extension" => LoginMethod::ExtendedDisplay,
             _ => return false,
         };
         true
     }
 
     pub(crate) fn skips_saved_password(&self) -> bool {
-        self.login_method != LoginMethod::Automatic
+        self.login_method == LoginMethod::RequestApproval
     }
 
     pub(crate) fn get_login_method(&self) -> &'static str {
         match self.login_method {
             LoginMethod::Automatic => "",
             LoginMethod::RequestApproval => "request-approval",
+            #[cfg(feature = "personal")]
+            LoginMethod::ExtendedDisplay => "personal-extension",
         }
     }
 }

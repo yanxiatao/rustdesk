@@ -5,6 +5,7 @@ import 'package:flutter_hbb/web/settings_page.dart';
 import 'package:get/get.dart';
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
+import '../../common/widgets/personal_devices.dart';
 import '../../models/platform_model.dart';
 import '../../models/state_model.dart';
 import 'connection_page.dart';
@@ -47,7 +48,9 @@ class HomePageState extends State<HomePage> {
 
   void initPages() {
     _pages.clear();
-    if (!bind.isIncomingOnly()) {
+    if (isAndroid && personalMode) {
+      _pages.add(_PersonalPage());
+    } else if (!bind.isIncomingOnly()) {
       _pages.add(ConnectionPage(
         appBarActions: [],
       ));
@@ -152,6 +155,20 @@ class HomePageState extends State<HomePage> {
     }
     return Text(bind.mainGetAppNameSync());
   }
+}
+
+class _PersonalPage extends StatelessWidget implements PageShape {
+  @override
+  String get title => '我的设备';
+
+  @override
+  Widget get icon => const Icon(Icons.devices);
+
+  @override
+  List<Widget> get appBarActions => const [];
+
+  @override
+  Widget build(BuildContext context) => const PersonalDevices();
 }
 
 class WebHomePage extends StatelessWidget {
