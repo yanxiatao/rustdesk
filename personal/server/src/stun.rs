@@ -1,5 +1,43 @@
 use std::net::{IpAddr, SocketAddr};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::Socket;
+
+#[cfg(not(target_os = "linux"))]
+mod portable {
+    use std::{io, net::SocketAddr};
+    use tokio::net::UdpSocket;
+
+    pub struct Socket(UdpSocket);
+    pub struct Route(SocketAddr);
+
+    impl Route {
+        pub fn peer(&self) -> SocketAddr {
+            self.0
+        }
+    }
+
+    impl Socket {
+        pub fn new(socket: socket2::Socket, _ipv6: bool) -> io::Result<Self> {
+            UdpSocket::from_std(socket.into()).map(Self)
+        }
+
+        pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Route)> {
+            let (size, peer) = self.0.recv_from(buffer).await?;
+            Ok((size, Route(peer)))
+        }
+
+        pub async fn respond(&self, data: &[u8], route: Route) -> io::Result<()> {
+            self.0.send_to(data, route.0).await?;
+            Ok(())
+        }
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub use portable::Socket;
+
 const COOKIE: u32 = 0x2112_A442;
 
 pub fn binding_response(packet: &[u8], addr: SocketAddr, output: &mut [u8; 44]) -> Option<usize> {

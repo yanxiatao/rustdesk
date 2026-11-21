@@ -202,8 +202,11 @@ fn tcp_listener(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
-    UdpSocket::from_std(bound_socket(addr, Type::DGRAM, Protocol::UDP)?.into())
+fn udp_socket(addr: SocketAddr) -> io::Result<stun::Socket> {
+    stun::Socket::new(
+        bound_socket(addr, Type::DGRAM, Protocol::UDP)?,
+        addr.is_ipv6(),
+    )
 }
 
 async fn control_listener(
@@ -378,15 +381,16 @@ async fn wake_lan(mac: [u8; 6], broadcast: SocketAddrV4) -> io::Result<()> {
     Ok(())
 }
 
-async fn stun_listener(socket: UdpSocket, hub: Shared) -> Result<()> {
+async fn stun_listener(mut socket: stun::Socket, hub: Shared) -> Result<()> {
     let mut packet = [0; 513];
     let mut response = [0; 44];
     loop {
-        let (len, addr) = socket.recv_from(&mut packet).await?;
+        let (len, route) = socket.recv(&mut packet).await?;
+        let addr = route.peer();
         if let Some(len) = stun::binding_response(&packet[..len], addr, &mut response) {
             if hub.lock().unwrap().allow_stun(addr.ip()) {
-                if let Err(err) = socket.send_to(&response[..len], addr).await {
-                    log::debug!("STUN response failed: {err}");
+                if let Err(err) = socket.respond(&response[..len], route).await {
+                    log::trace!("STUN response failed: {err}");
                 }
             }
         }

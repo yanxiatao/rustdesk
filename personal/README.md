@@ -18,7 +18,7 @@
 - 客户端使用 `personal` Cargo feature。打开「我的设备」，填写 DDNS 域名、CA 文本、设备名称和配对码。首次配对使用路由器初始化命令生成的管理员代码，其余设备从管理员客户端生成各自的代码。控制端保存的远控密码留在本机。
 - 若由 C8 发送唤醒包，把 `lan_broadcast` 设为目标 LAN 的 IPv4 定向广播地址，例如 `192.168.66.255:9`。设备卡里登记目标 MAC。其他地点可指定同一局域网内已配对、在线的 Windows 设备为发送端。
 - 在停服时备份 `server.json`、`devices.json` 和服务端 TLS 证书及私钥。恢复后核对文件所有者和权限。管理员设备丢失时，停服后用 `rustdesk-personal-server recover /etc/rustdesk-personal` 签发新配对码，恢复服务后先配对新管理员，再撤销丢失的设备。
-- 部署后先用移动数据网络验证 IPv6 入站、自动中继及换址重连。保持默认中继限额，记录 30 分钟满载时的 CPU、RSS、WAN 吞吐、DNS 和 Wi-Fi 延迟。线路可用吞吐及上网延迟决定 C8 的实际中继限额。
+- 部署后用移动数据网络验证 IPv6 入站、自动中继及换址重连。先用默认中继限额短测数分钟，比较空闲和满载时的 CPU、RSS、WAN 吞吐、DNS 和 Wi-Fi 延迟。根据上网延迟和 WAN 带宽余量调整中继限额。
 
 ## 客户端构建和验收
 
@@ -39,3 +39,4 @@
 - `src/common.rs`、`src/flutter.rs`、`src/flutter_ffi.rs` 和 `src/lib.rs` 接入个人版名称、设备管理和网络入口。Android 的 `MainApplication.kt` 及 `libs/scrap/src/android/ffi.rs` 负责系统密钥库。桌面和移动端首页、移动远控菜单以及会话画质控件添加个人版入口，`flutter/lib/web/bridge.dart` 为共享画质面板提供模式查询。
 - `Cargo.toml`、`Cargo.lock`、`build.py`、`flutter/ndk_arm64.sh`、Android 的 `build.gradle` 和 Flutter 构建工作流接入独立构建和安装包标识。
 - `build.rs` 在 Windows 主机上按编译目标选择构建步骤，使 Android 交叉构建只编译适用的原生代码。
+- `personal/server/src/main.rs`、`stun.rs` 和 `stun/linux.rs` 在 Linux 上保留 STUN 请求的目的地址作为回包源地址，使路由器使用多地址或动态 IPv6 地址时，客户端仍能收到来自目标地址的响应。

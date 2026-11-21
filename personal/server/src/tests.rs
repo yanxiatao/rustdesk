@@ -316,6 +316,37 @@ async fn authenticated_rendezvous_and_relay_ipv6() -> Result<()> {
     .await?
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_stun_replies_from_the_requested_address() -> Result<()> {
+    let socket = bound_socket(
+        (Ipv4Addr::UNSPECIFIED, 0).into(),
+        Type::DGRAM,
+        Protocol::UDP,
+    )?;
+    let port = socket
+        .local_addr()?
+        .as_socket()
+        .context("missing UDP address")?
+        .port();
+    let mut server = stun::Socket::new(socket, false)?;
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target: SocketAddr = (Ipv4Addr::new(127, 0, 0, 2), port).into();
+    client.send_to(b"request", target).await?;
+    time::timeout(Duration::from_secs(1), async {
+        let mut buf = [0; 8];
+        let (n, route) = server.recv(&mut buf).await?;
+        assert_eq!(&buf[..n], b"request");
+        server.respond(b"response", route).await?;
+        let (n, addr) = client.recv_from(&mut buf).await?;
+        assert_eq!(addr, target);
+        assert_eq!(&buf[..n], b"response");
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
 #[test]
 fn paired_device_survives_server_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
