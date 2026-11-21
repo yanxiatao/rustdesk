@@ -10,6 +10,8 @@ import 'personal_device_fields.dart';
 
 bool get personalMode => bind.mainGetCommonSync(key: 'personal-mode') == 'true';
 
+enum _PairingCodeAction { fixed, temporary, clear }
+
 class PersonalDevices extends StatefulWidget {
   const PersonalDevices({super.key});
 
@@ -125,7 +127,38 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     if (saved) await _load();
   }
 
-  Future<void> _issueCode() async {
+  Future<void> _managePairingCode() async {
+    final action = await showDialog<_PairingCodeAction>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('配对码'),
+        children: [
+          for (final entry in const {
+            _PairingCodeAction.fixed: '设置或修改固定配对码',
+            _PairingCodeAction.temporary: '生成临时配对码',
+            _PairingCodeAction.clear: '停用固定配对码',
+          }.entries)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, entry.key),
+              child: Text(entry.value),
+            ),
+        ],
+      ),
+    );
+    if (action == null || !mounted) return;
+    if (action == _PairingCodeAction.clear) {
+      if (await _confirm('停用固定配对码', '停用后，此码不能再用于添加设备。')) {
+        final saved = await _perform(() async {
+          await _request({'op': 'clear_fixed_code'});
+        });
+        if (saved && mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('固定配对码已停用')));
+        }
+      }
+      return;
+    }
+
     final role = await showDialog<String>(
       context: context,
       builder: (context) => SimpleDialog(
@@ -139,24 +172,34 @@ class _PersonalDevicesState extends State<PersonalDevices> {
         ],
       ),
     );
-    if (role == null) return;
+    if (role == null || !mounted) return;
+    String? fixed;
+    if (action == _PairingCodeAction.fixed) {
+      final fields = await showPersonalDeviceFields(context, '设置固定配对码', [
+        ('配对码（12–64 个字符）', ''),
+      ]);
+      if (fields == null) return;
+      fixed = fields.single;
+    }
     await _perform(() async {
       final data = await _request({
-        'op': 'create_code',
+        'op': fixed == null ? 'create_code' : 'set_fixed_code',
+        if (fixed != null) 'code': fixed,
         'roles': {
           'admin': role == '管理员',
           'control': role != '仅被控',
           'host': role != '仅主控',
         },
       });
-      final code = (data['reply']['code'] as List)
-          .map((val) => (val as int).toRadixString(16).padLeft(2, '0'))
-          .join();
+      final code = fixed ??
+          (data['reply']['code'] as List)
+              .map((val) => (val as int).toRadixString(16).padLeft(2, '0'))
+              .join();
       if (!mounted) return;
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('一次性配对码，10 分钟内有效'),
+          title: Text(fixed == null ? '一次性配对码，10 分钟内有效' : '固定配对码已保存，可重复使用'),
           content: SelectableText(code),
           actions: [
             TextButton(
@@ -362,10 +405,10 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                     prefixIcon: Icon(Icons.search), hintText: '搜索设备'),
               )),
               if (_admin)
-                IconButton(
-                    onPressed: _busy ? null : _issueCode,
+                TextButton.icon(
+                    onPressed: _busy ? null : _managePairingCode,
                     icon: const Icon(Icons.add_link),
-                    tooltip: '生成配对码'),
+                    label: const Text('配对码')),
               IconButton(
                   onPressed: _busy ? null : _load,
                   icon: const Icon(Icons.refresh),

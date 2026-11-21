@@ -29,9 +29,18 @@ pub async fn enroll(input: Enrollment) -> ResultType<()> {
     }
     let platform = if cfg!(windows) { "Windows" } else { "Android" };
     let id = Config::get_id();
-    let code = hex::decode(input.code.trim())?
-        .try_into()
-        .map_err(|_| hbb_common::anyhow::anyhow!("Invalid pairing code"))?;
+    let raw_code = input.code.trim();
+    let code = if raw_code.len() == 64 && raw_code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(raw_code, &mut bytes)?;
+        protocol::EnrollmentCode::Generated(bytes)
+    } else {
+        hbb_common::anyhow::ensure!(
+            protocol::valid_fixed_code(raw_code),
+            protocol::Rejection::InvalidFixedCode.to_string()
+        );
+        protocol::EnrollmentCode::Fixed(raw_code.to_owned())
+    };
     let public_key = Config::get_key_pair()
         .1
         .try_into()

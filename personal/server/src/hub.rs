@@ -1,8 +1,9 @@
 use crate::store::{self, Data, Record, Store, WakeTarget, CODE_TTL, MAX_DEVICES};
 use ring::hmac;
 use rustdesk_personal_protocol::{
-    relay_proof_input, Access, Device, Ice, Rejection, RelayHello, RelaySide, Reply, Request,
-    Roles, Secret, SessionId, SessionKind, LEASE_SECS, MAX_SIGNAL,
+    relay_proof_input, valid_fixed_code, Access, Device, EnrollmentCode, Ice, Rejection,
+    RelayHello, RelaySide, Reply, Request, Roles, Secret, SessionId, SessionKind, LEASE_SECS,
+    MAX_SIGNAL,
 };
 use std::{
     collections::HashMap,
@@ -23,6 +24,8 @@ const RELAY_WINDOW: Duration = Duration::from_secs(20);
 const SETUP_WINDOW: Duration = Duration::from_secs(30);
 const STUN_WINDOW: Duration = Duration::from_secs(15);
 const WAKE_WINDOW: Duration = Duration::from_secs(5);
+const FIXED_PAIRING_WINDOW: Duration = Duration::from_secs(60);
+const MAX_FIXED_ATTEMPTS: u8 = 6;
 
 struct Channel {
     device: String,
@@ -73,6 +76,7 @@ pub struct Hub {
     lan_broadcast: Option<SocketAddrV4>,
     bitrate_mbps: u32,
     next_channel: ChannelId,
+    fixed_pairing_window: (Instant, u8),
 }
 
 impl Hub {
@@ -88,6 +92,7 @@ impl Hub {
             stun: HashMap::new(),
             pending_wakes: HashMap::new(),
             next_channel: 0,
+            fixed_pairing_window: (Instant::now(), 0),
         }
     }
 
@@ -109,14 +114,37 @@ impl Hub {
         {
             return Err(Rejection::Invalid);
         }
+        if let EnrollmentCode::Fixed(code) = &code {
+            if !valid_fixed_code(code) {
+                return Err(Rejection::InvalidFixedCode);
+            }
+            let (since, attempts) = &mut self.fixed_pairing_window;
+            if since.elapsed() >= FIXED_PAIRING_WINDOW {
+                *since = Instant::now();
+                *attempts = 0;
+            }
+            if *attempts >= MAX_FIXED_ATTEMPTS {
+                return Err(Rejection::FixedPairingRate);
+            }
+            *attempts += 1;
+        }
         let mut next = self.store.data.clone();
         let now = store::unix_time();
         next.codes.retain(|entry| entry.expires > now);
-        let entry = next
-            .codes
-            .iter()
-            .position(|entry| store::verify(&code, &entry.verifier))
-            .ok_or(Rejection::Unauthorized)?;
+        let roles = match code {
+            EnrollmentCode::Generated(code) => {
+                let entry = next
+                    .codes
+                    .iter()
+                    .position(|entry| store::verify(&code, &entry.verifier))
+                    .ok_or(Rejection::Unauthorized)?;
+                next.codes.remove(entry).roles
+            }
+            EnrollmentCode::Fixed(code) => self
+                .store
+                .fixed_code_roles(&code)
+                .ok_or(Rejection::Unauthorized)?,
+        };
         if next.devices.contains_key(&id)
             || next
                 .devices
@@ -128,7 +156,6 @@ impl Hub {
         if next.devices.len() >= MAX_DEVICES {
             return Err(Rejection::Busy);
         }
-        let roles = next.codes.remove(entry).roles;
         let token = store::random().map_err(internal)?;
         next.devices.insert(
             id.clone(),
@@ -327,6 +354,18 @@ impl Hub {
                     code,
                     valid_seconds: CODE_TTL,
                 }
+            }
+            Request::SetFixedCode { roles: grant, code } if roles.admin && valid_roles(grant) => {
+                if !valid_fixed_code(&code) {
+                    return Err(Rejection::InvalidFixedCode);
+                }
+                self.store.set_fixed_code(grant, &code).map_err(internal)?;
+                self.fixed_pairing_window = (Instant::now(), 0);
+                Reply::Saved
+            }
+            Request::ClearFixedCode if roles.admin => {
+                self.store.clear_fixed_code().map_err(internal)?;
+                Reply::Saved
             }
             Request::Edit {
                 id,

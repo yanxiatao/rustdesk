@@ -625,6 +625,8 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
                 &request,
                 Request::Devices
                     | Request::CreateCode { .. }
+                    | Request::SetFixedCode { .. }
+                    | Request::ClearFixedCode
                     | Request::Edit { .. }
                     | Request::Revoke { .. }
                     | Request::SetWake { .. }

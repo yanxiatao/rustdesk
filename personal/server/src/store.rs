@@ -42,10 +42,19 @@ pub struct PairCode {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct FixedCode {
+    salt: Secret,
+    verifier: Secret,
+    roles: Roles,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Data {
     pub version: u16,
     pub devices: BTreeMap<String, Record>,
     pub codes: Vec<PairCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_code: Option<FixedCode>,
 }
 
 pub struct Store {
@@ -77,6 +86,7 @@ impl Store {
                 version: VERSION,
                 devices: BTreeMap::new(),
                 codes: Vec::new(),
+                fixed_code: None,
             },
             Err(err) => return Err(err).context("open device state"),
         };
@@ -121,6 +131,37 @@ impl Store {
         self.replace(next)?;
         Ok(code)
     }
+
+    pub fn set_fixed_code(&mut self, roles: Roles, code: &str) -> Result<()> {
+        let salt = random::<32>()?;
+        let mut next = self.data.clone();
+        next.fixed_code = Some(FixedCode {
+            salt,
+            verifier: code_tag(code.as_bytes(), &salt),
+            roles,
+        });
+        self.replace(next)
+    }
+
+    pub fn clear_fixed_code(&mut self) -> Result<()> {
+        if self.data.fixed_code.is_some() {
+            let mut next = self.data.clone();
+            next.fixed_code = None;
+            self.replace(next)?;
+        }
+        Ok(())
+    }
+
+    pub fn fixed_code_roles(&self, code: &str) -> Option<Roles> {
+        let fixed = self.data.fixed_code.as_ref()?;
+        hmac::verify(
+            &hmac::Key::new(hmac::HMAC_SHA256, code.as_bytes()),
+            &fixed.salt,
+            &fixed.verifier,
+        )
+        .ok()?;
+        Some(fixed.roles)
+    }
 }
 
 pub fn random<const N: usize>() -> Result<[u8; N]> {
@@ -132,10 +173,11 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 }
 
 pub fn verifier(secret: &Secret) -> Secret {
-    let tag = hmac::sign(
-        &hmac::Key::new(hmac::HMAC_SHA256, secret),
-        b"rd-personal/auth/v1",
-    );
+    code_tag(secret, b"rd-personal/auth/v1")
+}
+
+fn code_tag(secret: &[u8], domain: &[u8]) -> Secret {
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), domain);
     let mut output = [0; 32];
     output.copy_from_slice(tag.as_ref());
     output

@@ -1,5 +1,5 @@
 use super::*;
-use protocol::{network, RelaySide, SessionKind};
+use protocol::{network, EnrollmentCode, RelaySide, SessionKind};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use std::net::Ipv6Addr;
 
@@ -74,7 +74,7 @@ impl Fixture {
         let (_, Reply::Enrolled { token, .. }) = self
             .access(Access::Enroll {
                 id: id.into(),
-                code,
+                code: EnrollmentCode::Generated(code),
                 public_key: key,
                 alias: id.into(),
                 platform: "Windows".into(),
@@ -347,6 +347,89 @@ async fn wildcard_stun_replies_from_the_requested_address() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn fixed_code_is_reusable_and_admin_managed() -> Result<()> {
+    let f = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let token = f.enroll("owner", f.owner, [1; 32]).await?;
+    let mut owner = f.connect("owner", token, false).await?;
+    let roles = Roles {
+        admin: false,
+        control: false,
+        host: true,
+    };
+    let code = "办公手机-41-WiFi-东";
+    let issue = |code: &str| Request::SetFixedCode {
+        roles,
+        code: code.into(),
+    };
+    assert!(matches!(
+        network::call(&mut owner, issue(code)).await?,
+        Reply::Saved
+    ));
+    let enroll = |id: &str, key, code: &str| Access::Enroll {
+        id: id.into(),
+        code: EnrollmentCode::Fixed(code.into()),
+        public_key: key,
+        alias: "Phone".into(),
+        platform: "Android".into(),
+    };
+    let (
+        _,
+        Reply::Enrolled {
+            token,
+            roles: granted,
+        },
+    ) = f.access(enroll("phone", [2; 32], code)).await?
+    else {
+        bail!("fixed code did not enroll a device")
+    };
+    assert_eq!(roles, granted);
+    let mut phone = f.connect("phone", token, false).await?;
+    assert!(network::call(&mut phone, Request::ClearFixedCode)
+        .await
+        .is_err());
+    assert!(
+        matches!(f.access(enroll("tablet", [3; 32], code)).await?.1, Reply::Enrolled { roles: granted, .. } if granted == roles)
+    );
+
+    for _ in 0..4 {
+        let error = f
+            .access(enroll("untrusted", [4; 32], "incorrect-fixed-code"))
+            .await
+            .err()
+            .context("incorrect code was accepted")?;
+        assert_eq!(error.to_string(), Rejection::Unauthorized.to_string());
+    }
+    let error = f
+        .access(enroll("untrusted", [4; 32], "incorrect-fixed-code"))
+        .await
+        .err()
+        .context("fixed code limit was not enforced")?;
+    assert_eq!(error.to_string(), Rejection::FixedPairingRate.to_string());
+
+    let Reply::PairCode {
+        code: temporary, ..
+    } = network::call(&mut owner, Request::CreateCode { roles }).await?
+    else {
+        bail!("temporary code issuer was blocked by the fixed code limit")
+    };
+    f.enroll("laptop", temporary, [5; 32]).await?;
+    let replacement = "移动端-长期保存-5021";
+    network::call(&mut owner, issue(replacement)).await?;
+    assert!(f.access(enroll("another", [6; 32], code)).await.is_err());
+    assert!(matches!(
+        f.access(enroll("another", [6; 32], replacement)).await?.1,
+        Reply::Enrolled { .. }
+    ));
+    network::call(&mut owner, Request::ClearFixedCode).await?;
+    assert!(f
+        .access(enroll("third", [7; 32], replacement))
+        .await
+        .is_err());
+    f.connect("phone", token, false).await?;
+    Ok(())
+}
+
 #[test]
 fn paired_device_survives_server_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -357,9 +440,11 @@ fn paired_device_survives_server_restart() -> Result<()> {
         host: true,
     };
     let code = store.create_code(roles)?;
+    let fixed = "restart-persistent-code";
+    store.set_fixed_code(roles, fixed)?;
     let mut hub = Hub::new(store, None, 8);
     let access = || Access::Enroll {
-        code,
+        code: EnrollmentCode::Generated(code),
         id: "owner".into(),
         public_key: [1; 32],
         alias: "Test device".into(),
@@ -389,5 +474,12 @@ fn paired_device_survives_server_restart() -> Result<()> {
     };
     assert_eq!(devices[0].alias, "Test device");
     assert!(devices[0].online);
+    assert!(matches!(hub.enroll(Access::Enroll {
+        code: EnrollmentCode::Fixed(fixed.into()),
+        id: "phone".into(),
+        public_key: [2; 32],
+        alias: "Phone".into(),
+        platform: "Android".into(),
+    })?, Reply::Enrolled { roles: restored, .. } if restored == roles));
     Ok(())
 }

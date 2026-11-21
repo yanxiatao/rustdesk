@@ -319,6 +319,8 @@ async fn control_read(
         tokens -= 1;
         let result = match request {
             Request::CreateCode { .. }
+            | Request::SetFixedCode { .. }
+            | Request::ClearFixedCode
             | Request::Edit { .. }
             | Request::Revoke { .. }
             | Request::SetWake { .. } => {

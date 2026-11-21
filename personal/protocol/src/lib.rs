@@ -16,6 +16,21 @@ pub const MAX_SIGNAL: usize = 32 * 1024;
 pub type Secret = [u8; 32];
 pub type SessionId = [u8; 16];
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnrollmentCode {
+    Generated(Secret),
+    Fixed(String),
+}
+
+pub fn valid_fixed_code(code: &str) -> bool {
+    code.len() <= 256
+        && (12..=64).contains(&code.chars().count())
+        && code == code.trim()
+        && !code.chars().any(char::is_control)
+        && !(code.len() == 64 && code.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roles {
     pub admin: bool,
@@ -77,6 +92,8 @@ pub enum Rejection {
     Version,
     Unauthorized,
     Invalid,
+    InvalidFixedCode,
+    FixedPairingRate,
     Busy,
     Offline,
     Conflict,
@@ -91,6 +108,8 @@ impl std::fmt::Display for Rejection {
             Self::Version => "Unsupported personal server protocol version",
             Self::Unauthorized => "Device is not authorized",
             Self::Invalid => "Invalid personal server request",
+            Self::InvalidFixedCode => "Use a 12–64 character fixed pairing code. A 64-digit hexadecimal code is reserved for temporary codes.",
+            Self::FixedPairingRate => "Too many fixed pairing attempts. Try again in one minute or use a temporary code.",
             Self::Busy => "Personal server is busy",
             Self::Offline => "Device is offline",
             Self::Conflict => "Device is already paired or operation conflicts with its role",
@@ -113,7 +132,7 @@ pub struct Hello {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Access {
     Enroll {
-        code: Secret,
+        code: EnrollmentCode,
         id: String,
         public_key: Secret,
         alias: String,
@@ -134,6 +153,11 @@ pub enum Request {
     CreateCode {
         roles: Roles,
     },
+    SetFixedCode {
+        roles: Roles,
+        code: String,
+    },
+    ClearFixedCode,
     Edit {
         id: String,
         alias: String,
