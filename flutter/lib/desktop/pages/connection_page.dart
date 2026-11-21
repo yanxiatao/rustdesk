@@ -17,7 +17,9 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../common/widgets/peer_tab_page.dart';
+import '../../common/widgets/personal_devices.dart';
 import '../../common/widgets/autocomplete.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 
@@ -290,7 +292,7 @@ class _ConnectionPageState extends State<ConnectionPage>
   void onFocusChanged() {
     _idInputFocused.value = _idFocusNode.hasFocus;
     if (_idFocusNode.hasFocus) {
-      if (_allPeersLoader.needLoad) {
+      if (!personalMode && _allPeersLoader.needLoad) {
         _allPeersLoader.getAllPeers();
       }
 
@@ -304,6 +306,7 @@ class _ConnectionPageState extends State<ConnectionPage>
   @override
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
+    final personal = personalMode;
     return Column(
       children: [
         Expanded(
@@ -316,11 +319,11 @@ class _ConnectionPageState extends State<ConnectionPage>
             ).marginOnly(top: 22),
             SizedBox(height: 12),
             Divider().paddingOnly(right: 12),
-            Expanded(child: PeerTabPage()),
+            Expanded(child: personal ? const PersonalDevices() : PeerTabPage()),
           ],
         ).paddingOnly(left: 12.0)),
-        if (!isOutgoingOnly) const Divider(height: 1),
-        if (!isOutgoingOnly) OnlineStatusWidget()
+        if (!isOutgoingOnly && !personal) const Divider(height: 1),
+        if (!isOutgoingOnly && !personal) OnlineStatusWidget()
       ],
     );
   }
@@ -391,6 +394,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                 Expanded(
                     child: RawAutocomplete<Peer>(
                   optionsBuilder: (TextEditingValue textEditingValue) {
+                    if (personalMode) return const <Peer>[];
                     if (textEditingValue.text == '') {
                       _autocompleteOpts = const Iterable<Peer>.empty();
                     } else if (_allPeersLoader.peers.isEmpty &&
@@ -595,10 +599,11 @@ class _ConnectionPageState extends State<ConnectionPage>
                                       'Transfer file',
                                       () => onConnect(isFileTransfer: true)
                                     ),
-                                    (
-                                      'View camera',
-                                      () => onConnect(isViewCamera: true)
-                                    ),
+                                    if (!personalMode)
+                                      (
+                                        'View camera',
+                                        () => onConnect(isViewCamera: true)
+                                      ),
                                     (
                                       '${translate('Terminal')} (beta)',
                                       () => onConnect(isTerminal: true)
@@ -626,8 +631,10 @@ class _ConnectionPageState extends State<ConnectionPage>
                                             dismissOnClicked: true,
                                           ))
                                       .followedBy([
-                                        MenuEntryDivider<String>(),
-                                        _requestApprovalMenu(context),
+                                        if (!personalMode) ...[
+                                          MenuEntryDivider<String>(),
+                                          _requestApprovalMenu(context),
+                                        ],
                                       ])
                                       .map((e) => e.build(
                                           context,

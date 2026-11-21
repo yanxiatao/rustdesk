@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/api_server_warning.dart';
+import 'package:flutter_hbb/common/widgets/personal_server_settings.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/models/personal_model.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
@@ -70,6 +72,17 @@ void showServerSettingsWithValue(
     ServerConfig serverConfig,
     OverlayDialogManager dialogManager,
     void Function(VoidCallback)? upSetState) async {
+  if (personalMode) {
+    final context = globalKey.currentContext;
+    if (context == null) {
+      showToast(translate('Failed'));
+      return;
+    }
+    if (await showPersonalServerSettings(context, serverConfig)) {
+      upSetState?.call(() {});
+    }
+    return;
+  }
   const labelWidth = 120.0;
   const labelSpacing = 8.0;
   var isInProgress = false;

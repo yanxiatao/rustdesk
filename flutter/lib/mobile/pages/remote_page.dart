@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import '../../common/widgets/personal_devices.dart';
+import '../../models/personal_model.dart';
 import '../../common/widgets/personal_shortcuts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';

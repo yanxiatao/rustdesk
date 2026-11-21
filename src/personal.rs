@@ -611,7 +611,13 @@ enum Command {
 pub async fn command(value: &str) -> ResultType<serde_json::Value> {
     let command = serde_json::from_str::<Command>(value)?;
     match command {
-        Command::Status => Ok(serde_json::json!({ "paired": profile::current()?.is_some() })),
+        Command::Status => {
+            let current = profile::current()?;
+            Ok(serde_json::json!({
+                "paired": current.is_some(),
+                "host": current.as_ref().map(|profile| profile.host.as_str()),
+            }))
+        }
         Command::Enroll { input } => {
             profile::enroll(input).await?;
             Ok(serde_json::json!({ "paired": true }))

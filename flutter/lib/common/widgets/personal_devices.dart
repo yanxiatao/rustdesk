@@ -1,16 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../common.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import 'personal_device_fields.dart';
-
-bool get personalMode => bind.mainGetCommonSync(key: 'personal-mode') == 'true';
-
-enum _PairingCodeAction { fixed, temporary, clear }
 
 class PersonalDevices extends StatefulWidget {
   const PersonalDevices({super.key});
@@ -35,7 +30,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     super.initState();
     unawaited(_load());
     _refresh = Timer.periodic(const Duration(seconds: 12), (_) {
-      if (_paired == true) unawaited(_load());
+      unawaited(_load());
     });
   }
 
@@ -45,31 +40,18 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     super.dispose();
   }
 
-  Future<Map<String, dynamic>> _call(Map<String, dynamic> command) async {
-    final response = await bind.mainGetCommon(
-        key: 'personal-request:${jsonEncode(command)}');
-    final result = jsonDecode(response) as Map<String, dynamic>;
-    if (result['error'] != null) {
-      throw StateError(result['error'].toString());
-    }
-    return result;
-  }
-
-  Future<Map<String, dynamic>> _request(Map<String, dynamic> request) =>
-      _call({'op': 'request', 'request': request});
-
   Future<void> _load() async {
     if (_busy) return;
     _busy = true;
     try {
-      final status = await _call({'op': 'status'});
+      final status = await personalCommand({'op': 'status'});
       if (!mounted) return;
       setState(() {
         _paired = status['paired'] == true;
         _error = null;
       });
       if (_paired != true) return;
-      final data = await _request({'op': 'devices'});
+      final data = await personalRequest({'op': 'devices'});
       final devices =
           (data['reply']['devices'] as List).cast<Map<String, dynamic>>();
       if (!mounted) return;
@@ -79,14 +61,11 @@ class _PersonalDevicesState extends State<PersonalDevices> {
         _localId = data['id'] as String;
       });
     } catch (error) {
-      if (mounted) setState(() => _error = _message(error));
+      if (mounted) setState(() => _error = personalErrorMessage(error));
     } finally {
       _busy = false;
     }
   }
-
-  String _message(Object error) =>
-      error is StateError ? error.message : error.toString();
 
   Future<bool> _perform(Future<void> Function() action) async {
     if (_busy || !mounted) return false;
@@ -98,121 +77,11 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       await action();
       return true;
     } catch (error) {
-      if (mounted) setState(() => _error = _message(error));
+      if (mounted) setState(() => _error = personalErrorMessage(error));
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-  }
-
-  Future<void> _pair() async {
-    final fields = await showPersonalDeviceFields(context, '配对到个人服务器', [
-      ('域名或 IP', ''),
-      ('服务器 CA（DER Base64）', ''),
-      ('配对码', ''),
-      ('设备名称', ''),
-    ]);
-    if (fields == null) return;
-    final saved = await _perform(() async {
-      await _call({
-        'op': 'enroll',
-        'input': {
-          'host': fields[0],
-          'ca_der': fields[1],
-          'code': fields[2],
-          'alias': fields[3],
-        },
-      });
-    });
-    if (saved) await _load();
-  }
-
-  Future<void> _managePairingCode() async {
-    final action = await showDialog<_PairingCodeAction>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('配对码'),
-        children: [
-          for (final entry in const {
-            _PairingCodeAction.fixed: '设置或修改固定配对码',
-            _PairingCodeAction.temporary: '生成临时配对码',
-            _PairingCodeAction.clear: '停用固定配对码',
-          }.entries)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, entry.key),
-              child: Text(entry.value),
-            ),
-        ],
-      ),
-    );
-    if (action == null || !mounted) return;
-    if (action == _PairingCodeAction.clear) {
-      if (await _confirm('停用固定配对码', '停用后，此码不能再用于添加设备。')) {
-        final saved = await _perform(() async {
-          await _request({'op': 'clear_fixed_code'});
-        });
-        if (saved && mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('固定配对码已停用')));
-        }
-      }
-      return;
-    }
-
-    final role = await showDialog<String>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('选择新设备的权限'),
-        children: [
-          for (final role in ['主控和被控', '仅主控', '仅被控', '管理员'])
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, role),
-              child: Text(role),
-            ),
-        ],
-      ),
-    );
-    if (role == null || !mounted) return;
-    String? fixed;
-    if (action == _PairingCodeAction.fixed) {
-      final fields = await showPersonalDeviceFields(context, '设置固定配对码', [
-        ('配对码（12–64 个字符）', ''),
-      ]);
-      if (fields == null) return;
-      fixed = fields.single;
-    }
-    await _perform(() async {
-      final data = await _request({
-        'op': fixed == null ? 'create_code' : 'set_fixed_code',
-        if (fixed != null) 'code': fixed,
-        'roles': {
-          'admin': role == '管理员',
-          'control': role != '仅被控',
-          'host': role != '仅主控',
-        },
-      });
-      final code = fixed ??
-          (data['reply']['code'] as List)
-              .map((val) => (val as int).toRadixString(16).padLeft(2, '0'))
-              .join();
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(fixed == null ? '一次性配对码，10 分钟内有效' : '固定配对码已保存，可重复使用'),
-          content: SelectableText(code),
-          actions: [
-            TextButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: code));
-                if (context.mounted) Navigator.pop(context);
-              },
-              child: const Text('复制'),
-            ),
-          ],
-        ),
-      );
-    });
   }
 
   Future<void> _edit(Map<String, dynamic> device) async {
@@ -232,7 +101,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     if (fields == null) return;
     final roles = fields[3].split(',').map((role) => role.trim()).toSet();
     final saved = await _perform(() async {
-      await _request({
+      await personalRequest({
         'op': 'edit',
         'id': device['id'],
         'alias': fields[0],
@@ -262,7 +131,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       if (mac.isNotEmpty && !RegExp(r'^[0-9a-fA-F]{12}$').hasMatch(mac)) {
         throw StateError('请输入 6 字节 MAC 地址');
       }
-      await _request({
+      await personalRequest({
         'op': 'set_wake',
         'id': id,
         'via': fields[1].isEmpty ? null : fields[1],
@@ -295,21 +164,6 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       ) ??
       false;
 
-  Future<void> _forget() async {
-    if (!await _confirm('清除本机配对', '重新连接前需要新的配对码。服务器上的记录可由管理员撤销。')) {
-      return;
-    }
-    await _perform(() async {
-      await _call({'op': 'forget'});
-      if (mounted) {
-        setState(() {
-          _paired = false;
-          _devices = [];
-        });
-      }
-    });
-  }
-
   Future<void> _action(String action, Map<String, dynamic> device) async {
     final id = device['id'] as String;
     switch (action) {
@@ -320,14 +174,14 @@ class _PersonalDevicesState extends State<PersonalDevices> {
           return;
         }
         final saved = await _perform(() async {
-          await _request({'op': 'revoke', 'id': id});
+          await personalRequest({'op': 'revoke', 'id': id});
         });
         if (saved) await _load();
       case 'wake-config':
         await _wakeConfig(id);
       case 'wake':
         await _perform(() async {
-          await _request({'op': 'wake', 'id': id});
+          await personalRequest({'op': 'wake', 'id': id});
           if (mounted) {
             ScaffoldMessenger.of(context)
                 .showSnackBar(const SnackBar(content: Text('唤醒包已发送，等待设备上线')));
@@ -362,20 +216,11 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   @override
   Widget build(BuildContext context) {
     if (_paired != true) {
+      if (_paired == null && _error == null) return const SizedBox.shrink();
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_error != null) SelectableText(_error!),
-              FilledButton.icon(
-                onPressed: _busy ? null : _pair,
-                icon: const Icon(Icons.link),
-                label: const Text('配对到个人服务器'),
-              ),
-            ],
-          ),
+          child: SelectableText(_error ?? '请在设置的「ID/中继服务器」配置本机。'),
         ),
       );
     }
@@ -404,30 +249,21 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                 decoration: const InputDecoration(
                     prefixIcon: Icon(Icons.search), hintText: '搜索设备'),
               )),
-              if (_admin)
-                TextButton.icon(
-                    onPressed: _busy ? null : _managePairingCode,
-                    icon: const Icon(Icons.add_link),
-                    label: const Text('配对码')),
               IconButton(
                   onPressed: _busy ? null : _load,
                   icon: const Icon(Icons.refresh),
                   tooltip: '刷新'),
-              PopupMenuButton<String>(
-                onSelected: (action) async {
-                  if (action == 'forget') {
-                    await _forget();
-                  } else {
+              if (isWindows)
+                PopupMenuButton<String>(
+                  onSelected: (_) async {
                     const key = 'personal-mute-on-session';
                     final muted = bind.mainGetOptionSync(key: key) == 'Y';
                     await _perform(() async {
                       await bind.mainSetOption(
                           key: key, value: muted ? '' : 'Y');
                     });
-                  }
-                },
-                itemBuilder: (_) => [
-                  if (isWindows)
+                  },
+                  itemBuilder: (_) => [
                     CheckedPopupMenuItem(
                       value: 'mute',
                       checked: bind.mainGetOptionSync(
@@ -435,9 +271,8 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                           'Y',
                       child: const Text('本机被控时静音'),
                     ),
-                  const PopupMenuItem(value: 'forget', child: Text('清除本机配对')),
-                ],
-              ),
+                  ],
+                ),
             ],
           ),
           if (tags.isNotEmpty)

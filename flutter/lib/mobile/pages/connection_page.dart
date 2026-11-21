@@ -12,9 +12,11 @@ import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
 import '../../common/widgets/peer_tab_page.dart';
+import '../../common/widgets/personal_devices.dart';
 import '../../common/widgets/autocomplete.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import 'home_page.dart';
 
@@ -90,7 +92,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
-          child: PeerTabPage(),
+          child: isAndroid && personalMode
+              ? const PersonalDevices()
+              : PeerTabPage(),
         )
       ],
     ).marginOnly(top: 2, left: 10, right: 10);
@@ -106,7 +110,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void onFocusChanged() {
     _idEmpty.value = _idEditingController.text.isEmpty;
     if (_idFocusNode.hasFocus) {
-      if (_allPeersLoader.needLoad) {
+      if (!(isAndroid && personalMode) && _allPeersLoader.needLoad) {
         _allPeersLoader.getAllPeers();
       }
 
@@ -164,6 +168,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   padding: const EdgeInsets.only(left: 16, right: 16),
                   child: RawAutocomplete<Peer>(
                     optionsBuilder: (TextEditingValue textEditingValue) {
+                      if (isAndroid && personalMode) return const <Peer>[];
                       if (textEditingValue.text == '') {
                         _autocompleteOpts = const Iterable<Peer>.empty();
                       } else if (_allPeersLoader.peers.isEmpty &&
