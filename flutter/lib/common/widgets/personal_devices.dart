@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../common.dart';
 import '../../models/platform_model.dart';
+import 'personal_device_fields.dart';
 
 bool get personalMode => bind.mainGetCommonSync(key: 'personal-mode') == 'true';
 
@@ -102,51 +103,8 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     }
   }
 
-  Future<List<String>?> _fields(
-      String title, List<(String, String)> fields) async {
-    final values =
-        fields.map((field) => TextEditingController(text: field.$2)).toList();
-    try {
-      return await showDialog<List<String>>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(title),
-          content: SizedBox(
-            width: 460,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < fields.length; i++)
-                    TextField(
-                      controller: values[i],
-                      decoration: InputDecoration(labelText: fields[i].$1),
-                      autocorrect: false,
-                    ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('取消')),
-            FilledButton(
-                onPressed: () => Navigator.pop(
-                    context, values.map((v) => v.text.trim()).toList()),
-                child: const Text('确定')),
-          ],
-        ),
-      );
-    } finally {
-      for (final controller in values) {
-        controller.dispose();
-      }
-    }
-  }
-
   Future<void> _pair() async {
-    final fields = await _fields('配对到个人服务器', [
+    final fields = await showPersonalDeviceFields(context, '配对到个人服务器', [
       ('域名或 IP', ''),
       ('服务器 CA（DER Base64）', ''),
       ('配对码', ''),
@@ -215,7 +173,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   }
 
   Future<void> _edit(Map<String, dynamic> device) async {
-    final fields = await _fields('编辑设备', [
+    final fields = await showPersonalDeviceFields(context, '编辑设备', [
       ('名称', device['alias']),
       ('标签（逗号分隔）', (device['tags'] as List).join(', ')),
       ('备注', device['note']),
@@ -251,7 +209,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   }
 
   Future<void> _wakeConfig(String id) async {
-    final fields = await _fields('设置远程唤醒', [
+    final fields = await showPersonalDeviceFields(context, '设置远程唤醒', [
       ('MAC 地址（留空清除）', ''),
       ('唤醒设备 ID（留空由路由器发送）', ''),
     ]);
@@ -335,7 +293,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       case 'bitrate':
         const key = 'personal-bitrate-mbps';
         final value = bind.mainGetPeerOptionSync(id: id, key: key);
-        final fields = await _fields('设置下次会话的画质', [
+        final fields = await showPersonalDeviceFields(context, '设置下次会话的画质', [
           ('码率上限（1–500 Mb/s，留空为自动）', value),
         ]);
         if (fields == null) return;
