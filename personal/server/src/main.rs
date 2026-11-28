@@ -23,7 +23,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, watch, Semaphore},
+    sync::{mpsc, Mutex as AsyncMutex, Semaphore},
     time::{self, Instant},
 };
 use tokio_rustls::{rustls, TlsAcceptor};
@@ -31,7 +31,7 @@ use tokio_rustls::{rustls, TlsAcceptor};
 const HANDSHAKE: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const BUFFER: usize = 8192;
-type Shared = Arc<Mutex<Hub>>;
+type Shared = Arc<AsyncMutex<Hub>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +133,9 @@ fn tls(dir: &Path) -> Result<TlsAcceptor> {
     .with_no_client_auth()
     .with_single_cert(certs, key)?;
     config.alpn_protocols = vec![b"rd-personal/1".to_vec()];
+    // The personal client creates a new TLS config for every control connection.
+    config.send_tls13_tickets = 0;
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -148,7 +151,7 @@ async fn serve(config: Config, store: store::Store, acceptor: TlsAcceptor) -> Re
         ));
         log::info!("listening for control and STUN on {control}, relay on {relay}");
     }
-    let hub = Arc::new(Mutex::new(Hub::new(
+    let hub = Arc::new(AsyncMutex::new(Hub::new(
         store,
         config.lan_broadcast,
         config.relay_mbps,
@@ -172,14 +175,29 @@ async fn serve(config: Config, store: store::Store, acceptor: TlsAcceptor) -> Re
             relay_handshakes.clone(),
         ));
     }
-    let mut sweep = time::interval(Duration::from_secs(1));
+    tasks.spawn(maintain(hub));
+    tasks
+        .join_next()
+        .await
+        .context("network listeners stopped")??
+        .context("network listener stopped")?;
+    bail!("network listener ended unexpectedly")
+}
+
+async fn maintain(hub: Shared) -> Result<()> {
+    let changed = hub.lock().await.deadlines_changed.clone();
     loop {
-        tokio::select! {
-            task = tasks.join_next() => {
-                task.context("network listeners stopped")??.context("network listener stopped")?;
-                bail!("network listener ended unexpectedly");
+        let deadline = hub.lock().await.next_deadline();
+        if let Some(deadline) = deadline {
+            if deadline > std::time::Instant::now() {
+                tokio::select! {
+                    _ = time::sleep_until(deadline.into()) => {}
+                    _ = changed.notified() => continue,
+                }
             }
-            _ = sweep.tick() => hub.lock().unwrap().sweep(),
+            hub.lock().await.sweep();
+        } else {
+            changed.notified().await;
         }
     }
 }
@@ -262,7 +280,17 @@ async fn control(
     }
     if matches!(&hello.request, Access::Enroll { .. }) {
         let outcome =
-            tokio::task::spawn_blocking(move || hub.lock().unwrap().enroll(hello.request)).await?;
+            tokio::task::spawn_blocking(move || hub.blocking_lock().enroll(hello.request)).await?;
+        send(
+            &mut socket,
+            &outcome.unwrap_or_else(|reason| Reply::Error { reason }),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Access::Unpair { id, token } = hello.request {
+        let outcome =
+            tokio::task::spawn_blocking(move || hub.blocking_lock().unpair(&id, &token)).await?;
         send(
             &mut socket,
             &outcome.unwrap_or_else(|reason| Reply::Error { reason }),
@@ -271,11 +299,11 @@ async fn control(
         return Ok(());
     }
     let (inbox_tx, inbox) = mpsc::channel(24);
-    let (keep, live) = watch::channel(true);
+    let (close_tx, close_rx) = mpsc::channel(1);
     let auth = hub
         .lock()
-        .unwrap()
-        .authenticate(hello.request, inbox_tx.clone(), keep, addr.ip());
+        .await
+        .authenticate(hello.request, inbox_tx.clone(), close_tx, addr.ip());
     let (channel, roles) = match auth {
         Ok(entry) => entry,
         Err(reason) => {
@@ -289,11 +317,11 @@ async fn control(
         let (read, write) = tokio::io::split(socket);
         tokio::select! {
             result = control_read(read, hub.clone(), channel, inbox_tx) => result,
-            result = control_write(write, inbox, live) => result,
+            result = control_write(write, inbox, close_rx) => result,
         }
     }
     .await;
-    hub.lock().unwrap().disconnect(channel);
+    hub.lock().await.disconnect(channel);
     outcome
 }
 
@@ -301,7 +329,7 @@ async fn control_read(
     mut read: impl AsyncRead + Unpin,
     hub: Shared,
     channel: ChannelId,
-    inbox: mpsc::Sender<Reply>,
+    inbox: mpsc::Sender<Box<Reply>>,
 ) -> Result<()> {
     let mut tokens = 192usize;
     let mut window = Instant::now();
@@ -325,10 +353,10 @@ async fn control_read(
             | Request::Revoke { .. }
             | Request::SetWake { .. } => {
                 let hub = hub.clone();
-                tokio::task::spawn_blocking(move || hub.lock().unwrap().request(channel, request))
+                tokio::task::spawn_blocking(move || hub.blocking_lock().request(channel, request))
                     .await?
             }
-            _ => hub.lock().unwrap().request(channel, request),
+            _ => hub.lock().await.request(channel, request),
         };
         let reply = match result {
             Ok(Work::Deferred) => continue,
@@ -344,23 +372,28 @@ async fn control_read(
             },
             Err(reason) => Reply::Error { reason },
         };
-        inbox.send(reply).await.context("control writer exited")?;
+        inbox.send(Box::new(reply)).await.context("control writer exited")?;
     }
 }
 
 async fn control_write(
     mut write: impl AsyncWrite + Unpin,
-    mut inbox: mpsc::Receiver<Reply>,
-    mut live: watch::Receiver<bool>,
+    mut inbox: mpsc::Receiver<Box<Reply>>,
+    mut closing: mpsc::Receiver<Box<Reply>>,
 ) -> Result<()> {
-    tokio::select! {
-        result = async {
-            while let Some(reply) = inbox.recv().await {
-                send(&mut write, &reply).await?;
+    loop {
+        let reply = tokio::select! {
+            biased;
+            final_reply = closing.recv() => {
+                if let Some(reply) = final_reply {
+                    send(&mut write, &reply).await?;
+                }
+                return Ok(());
             }
-            Ok(())
-        } => result,
-        _ = live.wait_for(|value| !*value) => Ok(()),
+            next = inbox.recv() => next,
+        };
+        let Some(reply) = reply else { return Ok(()) };
+        send(&mut write, &reply).await?;
     }
 }
 
@@ -390,7 +423,7 @@ async fn stun_listener(mut socket: stun::Socket, hub: Shared) -> Result<()> {
         let (len, route) = socket.recv(&mut packet).await?;
         let addr = route.peer();
         if let Some(len) = stun::binding_response(&packet[..len], addr, &mut response) {
-            if hub.lock().unwrap().allow_stun(addr.ip()) {
+            if hub.lock().await.allow_stun(addr.ip()) {
                 if let Err(err) = socket.respond(&response[..len], route).await {
                     log::trace!("STUN response failed: {err}");
                 }
@@ -438,7 +471,7 @@ async fn relay(
     let id = hello.session;
     let pair = hub
         .lock()
-        .unwrap()
+        .await
         .open_relay(hello, nonce, proof, socket)?;
     drop(permit);
     let Some((mut a, mut b, mut canceled)) = pair else {
@@ -458,32 +491,42 @@ async fn relay(
             Ok::<_, anyhow::Error>(())
         } => result,
     };
-    hub.lock().unwrap().close_session(id);
+    hub.lock().await.close_session(id);
     outcome
 }
 
 struct Budget {
     ready: Mutex<Instant>,
     bytes_per_sec: u64,
+    burst: Duration,
 }
 
 impl Budget {
     fn new(mbps: u32) -> Self {
+        let bytes_per_sec = u64::from(mbps) * 125_000;
+        // Always allow one read. At high rates, keep up to two timer ticks of
+        // credit so a late wake doesn't throttle every subsequent 8 KiB.
+        let burst = Duration::from_nanos((BUFFER as u64 * 1_000_000_000).div_ceil(bytes_per_sec))
+            .max(Duration::from_millis(2));
         Self {
             ready: Mutex::new(Instant::now()),
-            bytes_per_sec: u64::from(mbps) * 125_000,
+            bytes_per_sec,
+            burst,
         }
     }
 
     async fn reserve(&self, bytes: usize) {
-        let start = {
+        let deadline = {
             let mut ready = self.ready.lock().unwrap();
-            let start = (*ready).max(Instant::now());
-            *ready = start
+            let now = Instant::now();
+            *ready = (*ready).max(now)
                 + Duration::from_nanos((bytes as u64 * 1_000_000_000).div_ceil(self.bytes_per_sec));
-            start
+            if *ready - now <= self.burst {
+                return;
+            }
+            *ready - self.burst
         };
-        time::sleep_until(start).await;
+        time::sleep_until(deadline).await;
     }
 }
 
@@ -492,7 +535,7 @@ async fn copy(
     mut write: impl AsyncWrite + Unpin,
     budget: &Budget,
 ) -> io::Result<()> {
-    let mut data = [0; BUFFER];
+    let mut data = vec![0; 512];
     loop {
         let len = read.read(&mut data).await?;
         if len == 0 {
@@ -500,6 +543,9 @@ async fn copy(
         }
         budget.reserve(len).await;
         write.write_all(&data[..len]).await?;
+        if len == data.len() && len < BUFFER {
+            data.resize(BUFFER, 0);
+        }
     }
 }
 

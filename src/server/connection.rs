@@ -76,6 +76,12 @@ use crate::virtual_display_manager;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
 mod trusted_devices;
+#[cfg(all(feature = "personal", windows))]
+mod personal;
+#[cfg(all(feature = "personal", windows))]
+mod personal_video_send;
+#[cfg(all(feature = "personal", windows))]
+mod microphone;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
 // How long a rejection counts, so also how long a blocked address stays blocked. Longer
@@ -375,7 +381,11 @@ pub struct Connection {
     #[cfg(feature = "personal")]
     personal_grant: Option<crate::personal::Grant>,
     #[cfg(all(feature = "personal", windows))]
-    extension_display: Option<crate::virtual_display_manager::rustdesk_idd::ExtensionDisplay>,
+    personal_low_bandwidth: bool,
+    #[cfg(all(feature = "personal", windows))]
+    extension_display: Option<crate::virtual_display_manager::personal_display::ExtensionDisplay>,
+    #[cfg(all(feature = "personal", windows))]
+    pending_personal_display: Option<personal::PendingDisplay>,
     #[cfg(all(feature = "personal", windows))]
     personal_mute: Option<crate::personal::audio::MuteGuard>,
     // The place among the unauthorized connections; given back at authorization.
@@ -392,7 +402,7 @@ pub struct Connection {
     block_input: bool,
     privacy_mode: bool,
     // Dropping the receiver cancels the pending activation.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     privacy_preparation: Option<(
         String,
         hbb_common::tokio::sync::oneshot::Receiver<ResultType<Option<u32>>>,
@@ -477,6 +487,10 @@ pub struct Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    #[cfg(all(feature = "personal", windows))]
+    personal_gamepads: Option<crate::personal::gamepad::Gamepads>,
+    #[cfg(all(feature = "personal", windows))]
+    personal_microphone: Option<crate::personal::microphone::Sink>,
 }
 
 impl ConnInner {
@@ -559,13 +573,6 @@ impl Connection {
         #[cfg(target_os = "android")]
         let control_permissions = None;
         let _raii_id = raii::ConnectionID::new(id);
-        #[cfg(feature = "personal")]
-        if let Some(grant) = &personal_grant {
-            if matches!(grant.kind, rustdesk_personal_protocol::SessionKind::Desktop
-                | rustdesk_personal_protocol::SessionKind::ExtendedDisplay) {
-                video_service::VIDEO_QOS.lock().unwrap().personal_bitrate_limit(id, grant.relay_bitrate_kbps);
-            }
-        }
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();
@@ -616,10 +623,14 @@ impl Connection {
             port_forward_address: "".to_owned(),
             tx_to_cm,
             authorized: false,
+            #[cfg(all(feature = "personal", windows))]
+            personal_low_bandwidth: false,
             #[cfg(feature = "personal")]
             personal_grant,
             #[cfg(all(feature = "personal", windows))]
             extension_display: None,
+            #[cfg(all(feature = "personal", windows))]
+            pending_personal_display: None,
             #[cfg(all(feature = "personal", windows))]
             personal_mute: None,
             unauthorized_id: Some(unauthorized),
@@ -632,7 +643,7 @@ impl Connection {
             recording: Self::permission(keys::OPTION_ENABLE_RECORD_SESSION, &control_permissions),
             block_input: Self::permission(keys::OPTION_ENABLE_BLOCK_INPUT, &control_permissions),
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "personal")))]
             privacy_preparation: None,
             control_permissions,
             last_test_delay: None,
@@ -694,6 +705,10 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
+            #[cfg(all(feature = "personal", windows))]
+            personal_gamepads: None,
+            #[cfg(all(feature = "personal", windows))]
+            personal_microphone: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
@@ -742,6 +757,18 @@ impl Connection {
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
+        #[cfg(all(feature = "personal", windows))]
+        let personal_direct = conn.personal_grant.is_some()
+            && conn.stream.webrtc_relayed().await == Some(false);
+        #[cfg(all(feature = "personal", windows))]
+        let mut personal_video_sender: Option<personal_video_send::VideoSender> = None;
+        #[cfg(all(feature = "personal", windows))]
+        let mut prefetched_video = None;
+        let notify_fetched = |instant: Instant, value: &Message| {
+            if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+            }
+        };
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
@@ -770,8 +797,29 @@ impl Connection {
         }
 
         loop {
+            #[cfg(all(feature = "personal", windows))]
+            let display_deadline = conn.pending_personal_display.as_ref().map(|pending| pending.deadline);
+            #[cfg(all(feature = "personal", windows))]
+            let sending_video = personal_video_sender.as_ref().is_some_and(|sender| sender.is_sending());
+            #[cfg(not(all(feature = "personal", windows)))]
+            let sending_video = false;
+            #[cfg(all(feature = "personal", windows))]
+            let already_fetched = prefetched_video.is_some();
+            #[cfg(not(all(feature = "personal", windows)))]
+            let already_fetched = false;
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
+                _ = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(deadline) = display_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                } => {
+                    #[cfg(all(feature = "personal", windows))]
+                    conn.timeout_personal_display().await;
+                }
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
                 // told to go to make room, or past the grace for its authorization. Neither
@@ -856,6 +904,11 @@ impl Connection {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(all(feature = "personal", windows))]
+                                if !enabled {
+                                    conn.personal_gamepads.take();
+                                    conn.stop_personal_microphone("被控端已关闭键鼠权限").await;
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -882,6 +935,10 @@ impl Connection {
                                 }
                             } else if &name == "audio" {
                                 conn.audio = enabled;
+                                #[cfg(all(feature = "personal", windows))]
+                                if !enabled {
+                                    conn.stop_personal_microphone("被控端已关闭音频权限").await;
+                                }
                                 conn.send_permission(Permission::Audio, enabled).await;
                                 if conn.authorized {
                                     if let Some(s) = conn.server.upgrade() {
@@ -923,7 +980,7 @@ impl Connection {
                                 conn.block_input = enabled;
                                 conn.send_permission(Permission::BlockInput, enabled).await;
                             } else if &name == "privacy_mode" {
-                                #[cfg(windows)]
+                                #[cfg(all(windows, not(feature = "personal")))]
                                 if !enabled {
                                     conn.privacy_preparation = None;
                                 }
@@ -999,7 +1056,7 @@ impl Connection {
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
-                            #[cfg(windows)]
+                            #[cfg(all(windows, not(feature = "personal")))]
                             conn.privacy_preparation.take();
                             let msg_out = match state {
                                 privacy_mode::PrivacyModeState::OffSucceeded => {
@@ -1135,18 +1192,71 @@ impl Connection {
                         break;
                     }
                 }
-                Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
-                            video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
+                result = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(sender) = personal_video_sender.as_mut() {
+                        return sender.finish().await;
+                    }
+                    std::future::pending::<ResultType<()>>().await
+                }, if sending_video => {
+                    if let Err(err) = result {
+                        conn.on_close(&err.to_string(), false).await;
+                        break;
+                    }
+                }
+                Some((instant, value)) = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(next) = prefetched_video.take() {
+                        return Some(next);
+                    }
+                    rx_video.recv().await
+                }, if !sending_video => {
+                    if !already_fetched && !conn.video_ack_required {
+                        notify_fetched(instant, &value);
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    let value = conn.personal_video_message(value);
+                    #[cfg(all(feature = "personal", windows))]
+                    if personal_direct
+                        && conn.is_authed_remote_conn()
+                        && personal_video_send::VideoSender::needs_separate_send(&value, conn.personal_low_bandwidth)
+                    {
+                        if let Stream::WebRTC(stream) = &conn.stream {
+                            let sender = personal_video_sender.get_or_insert_with(|| personal_video_send::VideoSender::new(stream));
+                            if let Err(err) = sender.start(value) {
+                                conn.on_close(&err.to_string(), false).await;
+                                break;
+                            }
+                            continue;
                         }
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    if personal_direct && !conn.video_ack_required && conn.is_authed_remote_conn()
+                        && value.video_frame().has_h265s()
+                        && {
+                            let qos = video_service::VIDEO_QOS.lock().unwrap();
+                            qos.personal_can_prefetch_video(id) && instant.elapsed() < qos.spf()
+                        }
+                    {
+                        let write = conn.stream.send(&value as &Message);
+                        if let Err(err) = personal_video_send::prefetch_while_sending(
+                            write, &mut rx_video, &mut prefetched_video, notify_fetched,
+                        ).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        continue;
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
                 },
-                Some((instant, value)) = rx.recv() => {
+                // Regular outgoing messages and delay probes share the WebRTC send gate.
+                // Leave them queued during a video send so waiting for that gate can't block input.
+                Some((instant, value)) = rx.recv(), if !sending_video => {
+                    #[cfg(all(feature = "personal", windows))]
+                    conn.release_stopped_personal_microphone();
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
@@ -1220,7 +1330,10 @@ impl Connection {
                         #[cfg(windows)]
                         ipc::Data::PrivacyModeState((_, privacy_mode::PrivacyModeState::OffUnknown, impl_key)) => {
                             if privacy_mode::get_cur_impl_key().as_deref() == Some(impl_key.as_str()) {
-                                conn.privacy_preparation = None;
+                                #[cfg(all(windows, not(feature = "personal")))]
+                                {
+                                    conn.privacy_preparation = None;
+                                }
                                 conn.send(crate::common::make_privacy_mode_msg(
                                     back_notification::PrivacyModeState::PrvOffUnknown,
                                     impl_key,
@@ -1241,7 +1354,7 @@ impl Connection {
                 _ = second_timer.tick() => {
                     #[cfg(windows)]
                     conn.portable_check();
-                    #[cfg(windows)]
+                    #[cfg(all(windows, not(feature = "personal")))]
                     if let Some((impl_key, _)) = conn.privacy_preparation.as_ref() {
                         let impl_key = impl_key.clone();
                         conn.turn_on_privacy(impl_key).await;
@@ -1258,7 +1371,7 @@ impl Connection {
                     #[cfg(feature = "hwcodec")]
                     conn.update_supported_encoding();
                 }
-                _ = test_delay_timer.tick() => {
+                _ = test_delay_timer.tick(), if !sending_video => {
                     if last_recv_time.elapsed() >= SEC30 {
                         conn.on_close("Timeout", true).await;
                         break;
@@ -1294,6 +1407,8 @@ impl Connection {
                 },
             }
         }
+        #[cfg(all(feature = "personal", windows))]
+        drop(personal_video_sender);
 
         #[cfg(feature = "unix-file-copy-paste")]
         {
@@ -1978,6 +2093,16 @@ impl Connection {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(all(feature = "personal", target_os = "android"))]
+        if self.personal_grant.is_some()
+            && self.is_remote()
+            && scrap::android::call_main_service_get_by_name("boot_capture_pending")
+                .is_ok_and(|state| state == "true")
+        {
+            self.send_login_error("Allow screen capture on the Android device, then reconnect.")
+                .await;
+            return false;
+        }
         #[cfg(all(feature = "personal", windows))]
         if self.personal_grant.as_ref().is_some_and(|grant|
             grant.kind == rustdesk_personal_protocol::SessionKind::ExtendedDisplay)
@@ -1987,7 +2112,7 @@ impl Connection {
                 return false;
             }
             let display = tokio::task::spawn_blocking(
-                crate::virtual_display_manager::rustdesk_idd::ExtensionDisplay::create,
+                crate::virtual_display_manager::personal_display::ExtensionDisplay::create,
             ).await;
             match display {
                 Ok(Ok(display)) => self.extension_display = Some(display),
@@ -2049,11 +2174,12 @@ impl Connection {
             self.tx_from_authed.clone(),
             self.lr.clone(),
         ));
-        #[cfg(all(feature = "personal", windows))]
-        if self.extension_display.is_some() {
-            if let Some(session) = self.authed_conn_id.as_mut() {
-                session.keep_other_virtual_displays();
-            }
+        #[cfg(feature = "personal")]
+        if let Some(grant) = self.personal_grant.as_ref().filter(|_| self.is_remote()) {
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .personal_bitrate_limit(self.inner.id(), grant.relay_bitrate_kbps);
         }
         self.session_last_recv_time = SESSIONS
             .lock()
@@ -2088,14 +2214,12 @@ impl Connection {
             pi.hostname = DEVICE_NAME.lock().unwrap().clone();
             pi.platform = "Android".into();
         }
-        #[cfg(all(target_os = "macos", not(feature = "unix-file-copy-paste")))]
+        #[cfg(any(feature = "personal", target_os = "windows", target_os = "linux", target_os = "macos"))]
         let mut platform_additions = serde_json::Map::new();
-        #[cfg(any(
-            target_os = "windows",
-            target_os = "linux",
-            all(target_os = "macos", feature = "unix-file-copy-paste")
-        ))]
-        let mut platform_additions = serde_json::Map::new();
+        #[cfg(feature = "personal")]
+        if self.personal_grant.is_some() && self.is_remote() {
+            platform_additions.insert("personal_lan_high_bitrate".into(), serde_json::Value::Bool(true));
+        }
         #[cfg(target_os = "linux")]
         {
             if crate::platform::current_is_wayland() {
@@ -2104,10 +2228,20 @@ impl Connection {
         }
         #[cfg(target_os = "windows")]
         {
+            #[cfg(feature = "personal")]
+            if self.personal_grant.is_some() && self.is_remote() {
+                platform_additions.insert("personal_session".into(), json!(true));
+                platform_additions.insert("personal_virtual_mic".into(), json!(true));
+                if virtual_display_manager::is_virtual_display_supported() {
+                    platform_additions.insert("personal_display_modes".into(), json!(true));
+                }
+                platform_additions.insert("personal_max_fps".into(), json!(crate::personal::HOST_VIDEO_FPS));
+            }
             platform_additions.insert(
                 "is_installed".into(),
                 json!(crate::platform::is_installed()),
             );
+            #[cfg(not(feature = "personal"))]
             if crate::platform::is_installed() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
@@ -2147,7 +2281,7 @@ impl Connection {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
 
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+        #[cfg(any(feature = "personal", target_os = "linux", target_os = "windows", target_os = "macos"))]
         if !platform_additions.is_empty() {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
         }
@@ -2267,10 +2401,18 @@ impl Connection {
                 self.send(msg_out).await;
             }
 
-            try_activate_screen();
-
-            match super::display_service::update_get_sync_displays_on_login().await {
+            match self.displays_on_remote_login().await {
                 Err(err) => {
+                    #[cfg(all(windows, feature = "personal"))]
+                    if self.extension_display.is_none() {
+                        hbb_common::throttled_log!(
+                            Duration::from_secs(60),
+                            warn,
+                            "Failed to prepare Windows remote displays: {err:#}"
+                        );
+                        self.send_login_error(format!("{err:#}")).await;
+                        return false;
+                    }
                     res.set_error(format!("{}", err));
                 }
                 Ok((displays, primary_display_idx)) => {
@@ -2327,6 +2469,12 @@ impl Connection {
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        #[cfg(all(feature = "personal", windows))]
+        if self.extension_display.is_some() {
+            if let Err(error) = self.send_personal_display_mode(None).await {
+                log::warn!("Read initial personal display mode: {error}");
+            }
+        }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
@@ -2368,6 +2516,28 @@ impl Connection {
             }
         }
         true
+    }
+
+    async fn displays_on_remote_login(&mut self) -> ResultType<(Vec<DisplayInfo>, usize)> {
+        #[cfg(all(windows, feature = "personal"))]
+        {
+            let view_only = self.options_in_login.as_ref().is_some_and(|option| {
+                option.disable_keyboard.enum_value().ok() == Some(BoolOption::Yes)
+            });
+            let wake_primary =
+                self.extension_display.is_none() && self.peer_keyboard_enabled() && !view_only;
+            let (displays, primary, can_wake_screen) =
+                display_service::update_get_personal_sync_displays_on_login(wake_primary).await?;
+            if can_wake_screen {
+                try_activate_screen();
+            }
+            Ok((displays, primary))
+        }
+        #[cfg(not(all(windows, feature = "personal")))]
+        {
+            try_activate_screen();
+            display_service::update_get_sync_displays_on_login().await
+        }
     }
 
     fn try_sub_camera_displays(&mut self) {
@@ -3339,6 +3509,14 @@ impl Connection {
                 return true;
             }
             match msg.union {
+                #[cfg(all(feature = "personal", windows))]
+                Some(message::Union::PersonalSession(request)) => {
+                    self.handle_personal_session(&request.json).await;
+                }
+                #[cfg(all(feature = "personal", windows))]
+                Some(message::Union::PersonalMicFrame(frame)) => {
+                    self.handle_personal_mic_frame(frame).await;
+                }
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
                     if self.is_authed_view_camera_conn() {
@@ -4255,6 +4433,8 @@ impl Connection {
                 }
                 Some(message::Union::VoiceCallRequest(request)) => {
                     if request.is_connect {
+                        #[cfg(all(feature = "personal", windows))]
+                        self.stop_personal_microphone("已切换到 RustDesk 语音通话").await;
                         self.voice_call_request_timestamp = Some(
                             NonZeroI64::new(request.req_timestamp)
                                 .unwrap_or(NonZeroI64::new(get_time()).unwrap()),
@@ -4959,6 +5139,14 @@ impl Connection {
             msg_out
         };
 
+        #[cfg(feature = "personal")]
+        {
+            log::trace!("Ignoring legacy virtual display toggle for display {}", t.display);
+            self.send(make_msg("被控端使用常驻虚拟显示器，无法远程插拔。".to_owned()))
+                .await;
+        }
+
+        #[cfg(not(feature = "personal"))]
         if t.on {
             if !virtual_display_manager::is_virtual_display_supported() {
                 self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
@@ -5001,7 +5189,22 @@ impl Connection {
                 let display_idx = d.unwrap_or(self.display_idx);
                 if let Some(display) = displays.get(display_idx) {
                     let name = display.name();
-                    #[cfg(windows)]
+                    #[cfg(all(windows, feature = "personal"))]
+                    let _display_operation =
+                        match virtual_display_manager::personal_display::normal_resolution_use(&name) {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(5),
+                                    warn,
+                                    "Failed to change resolution of '{}': {}",
+                                    name,
+                                    error
+                                );
+                                return;
+                            }
+                        };
+                    #[cfg(all(windows, not(feature = "personal")))]
                     if let Some(_ok) =
                         virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
                             &name,
@@ -5013,7 +5216,7 @@ impl Connection {
                     }
                     #[allow(unused_mut)]
                     let mut record_changed = true;
-                    #[cfg(windows)]
+                    #[cfg(all(windows, not(feature = "personal")))]
                     if virtual_display_manager::amyuni_idd::is_my_display(&name) {
                         record_changed = false;
                     }
@@ -5093,12 +5296,38 @@ impl Connection {
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
         #[cfg(feature = "personal")]
-        if let Some(grant) = self.personal_grant.as_ref().filter(|_| o.personal_bitrate_kbps != 0) {
-            let limit = match (grant.relay_bitrate_kbps, o.personal_bitrate_kbps) {
-                (Some(relay), setting) => Some(relay.min(setting)),
-                (None, setting) => Some(setting.min(500_000)),
-            };
-            video_service::VIDEO_QOS.lock().unwrap().personal_bitrate_limit(self.inner.id(), limit);
+        if let Some(grant) = self.personal_grant.as_ref().filter(|_| self.is_remote()) {
+            let mut qos = video_service::VIDEO_QOS.lock().unwrap();
+            if let Some(setting) = o.personal_bitrate_kbps {
+                if setting == 0 || (1000..=500_000).contains(&setting) {
+                    let limit = match (grant.relay_bitrate_kbps, setting) {
+                        (relay, 0) => relay,
+                        (Some(relay), _) => Some(relay.min(setting)),
+                        (None, _) => Some(setting),
+                    };
+                    #[cfg(windows)]
+                    {
+                        self.personal_low_bandwidth = limit
+                            .is_some_and(|limit| limit <= personal_video_send::LOW_BANDWIDTH_KBPS);
+                    }
+                    qos.personal_bitrate_limit(self.inner.id(), limit);
+                } else {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(5),
+                        warn,
+                        "Invalid personal bitrate limit: {setting} kbps"
+                    );
+                }
+            }
+            if let Some(enabled) = o.personal_data_saver {
+                qos.personal_data_saver(self.inner.id(), enabled);
+            }
+            if let Some(enabled) = o.personal_lan_high_bitrate {
+                qos.personal_lan_high_bitrate(self.inner.id(), enabled);
+            }
+            if o.personal_h264_filler {
+                qos.set_personal_h264_filler_support(self.inner.id());
+            }
         }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
@@ -5227,6 +5456,8 @@ impl Connection {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(all(feature = "personal", windows))]
+                if self.disable_keyboard { self.personal_gamepads.take(); }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5343,7 +5574,7 @@ impl Connection {
 
     // Return while pending instead of awaiting here: the connection must keep
     // processing remote input and video while its timer polls for completion.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     fn poll_privacy_preparation(
         &mut self,
         impl_key: &str,
@@ -5373,7 +5604,7 @@ impl Connection {
 
     async fn turn_on_privacy(&mut self, impl_key: String) {
         if !self.is_authed_remote_conn() || !self.privacy_mode {
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "personal")))]
             self.privacy_preparation.take();
             let msg_out = crate::common::make_privacy_mode_msg(
                 back_notification::PrivacyModeState::PrvOnFailedDenied,
@@ -5383,7 +5614,7 @@ impl Connection {
             return;
         }
 
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "personal")))]
         let prepared_display = match self.poll_privacy_preparation(&impl_key) {
             Ok(std::task::Poll::Pending) => return,
             Ok(std::task::Poll::Ready(display)) => display,
@@ -5430,7 +5661,7 @@ impl Connection {
             let turn_on_res = privacy_mode::turn_on_privacy(
                 &impl_key,
                 self.inner.id,
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "personal")))]
                 prepared_display,
             )
             .await;
@@ -5492,7 +5723,7 @@ impl Connection {
     }
 
     async fn turn_off_privacy(&mut self, impl_key: String) {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "personal")))]
         if self.privacy_preparation.take().is_some() && !privacy_mode::is_in_privacy_mode() {
             // The worker cleans up preparation. Restoring an inactive Mode 2 here
             // would unplug all virtual displays and race that cleanup.
@@ -5553,7 +5784,13 @@ impl Connection {
             return;
         }
         self.closed = true;
-        #[cfg(windows)]
+        #[cfg(all(feature = "personal", windows))]
+        self.clear_personal_display_probe();
+        #[cfg(all(feature = "personal", windows))]
+        self.personal_gamepads.take();
+        #[cfg(all(feature = "personal", windows))]
+        self.personal_microphone.take();
+        #[cfg(all(windows, not(feature = "personal")))]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
@@ -6246,6 +6483,9 @@ impl Connection {
             && option.image_quality.enum_value() == Ok(ImageQuality::NotSet)
             && option.custom_image_quality == 0
             && option.custom_fps == 0
+            && option.personal_data_saver.is_none()
+            && option.personal_lan_high_bitrate.is_none()
+            && !option.personal_h264_filler
             && Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
@@ -6390,6 +6630,9 @@ impl Connection {
 
     fn option_has_non_view_camera_login_field(option: &OptionMessage) -> bool {
         !(Self::is_bool_option_not_set(option.lock_after_session_end)
+            && option.personal_data_saver.is_none()
+            && option.personal_lan_high_bitrate.is_none()
+            && !option.personal_h264_filler
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
             && Self::is_bool_option_not_set(option.block_input)
@@ -6407,6 +6650,9 @@ impl Connection {
         option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || option.custom_image_quality != 0
             || option.custom_fps != 0
+            || option.personal_data_saver.is_some()
+            || option.personal_lan_high_bitrate.is_some()
+            || option.personal_h264_filler
             || option.supported_decoding.is_some()
             || !Self::is_bool_option_not_set(option.lock_after_session_end)
             || !Self::is_bool_option_not_set(option.show_remote_cursor)
@@ -6435,6 +6681,7 @@ impl Connection {
         match msg.union.as_ref() {
             Some(message::Union::MouseEvent(_)) => "mouse_event",
             Some(message::Union::AudioFrame(_)) => "audio_frame",
+            Some(message::Union::PersonalMicFrame(_)) => "personal_mic_frame",
             Some(message::Union::PointerDeviceEvent(_)) => "pointer_device_event",
             Some(message::Union::KeyEvent(_)) => "key_event",
             Some(message::Union::Clipboard(_)) => "clipboard",
@@ -7161,11 +7408,7 @@ mod raii {
         }
     }
 
-    pub struct AuthedConnID(
-        i32,
-        AuthConnType,
-        #[cfg(all(feature = "personal", windows))] bool,
-    );
+    pub struct AuthedConnID(i32, AuthConnType);
 
     impl AuthedConnID {
         pub(super) fn is_newer_session_remote(c: &AuthedConn, id: i32, key: &SessionKey) -> bool {
@@ -7212,17 +7455,7 @@ mod raii {
                     .unwrap()
                     .on_connection_open(conn_id);
             }
-            Self(
-                conn_id,
-                conn_type,
-                #[cfg(all(feature = "personal", windows))]
-                false,
-            )
-        }
-
-        #[cfg(all(feature = "personal", windows))]
-        pub(super) fn keep_other_virtual_displays(&mut self) {
-            self.2 = true;
+            Self(conn_id, conn_type)
         }
 
         fn check_wake_lock() {
@@ -7363,10 +7596,6 @@ mod raii {
                 display_service::restore_resolutions();
                 #[cfg(all(windows, not(feature = "personal")))]
                 let _ = virtual_display_manager::reset_all();
-                #[cfg(all(windows, feature = "personal"))]
-                if !self.2 {
-                    let _ = virtual_display_manager::reset_all();
-                }
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();
@@ -8012,6 +8241,10 @@ mod test {
                     (
                         option_msg(|o| o.image_quality = ImageQuality::Balanced.into()),
                         None,
+                    ),
+                    (
+                        option_msg(|o| o.personal_lan_high_bitrate = Some(true)),
+                        Some("misc.option"),
                     ),
                     (
                         misc_msg(|m| m.set_toggle_privacy_mode(TogglePrivacyMode::new())),

@@ -19,6 +19,7 @@ object FFI {
     external fun startService()
     external fun onVideoFrameUpdate(buf: ByteBuffer)
     external fun onAudioFrameUpdate(buf: ByteBuffer)
+    external fun onPersonalMicPcm(run: Long, buffer: ByteBuffer): Boolean
     external fun translateLocale(localeName: String, input: String): String
     external fun refreshScreen()
     external fun closeAllSessions()
@@ -30,4 +31,9 @@ object FFI {
     external fun isServiceClipboardEnabled(): Boolean
     external fun setDocumentLogsEnabled(enabled: Boolean)
     external fun setInputServiceOpen(open: Boolean)
+    external fun setPersonalVideo(renderer: Any, attached: Boolean)
+    external fun onPersonalVideoSubmitted(token: Long, texture: Long, width: Int, height: Int, pts: Long, capacity: Int)
+    external fun onPersonalVideoRendered(token: Long, micros: Long, decoder: String)
+    external fun onPersonalVideoSurface(token: Long)
+    external fun onPersonalVideoError(token: Long, message: String)
 }

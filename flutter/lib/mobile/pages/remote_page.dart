@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import '../../models/personal_model.dart';
 import '../../common/widgets/personal_shortcuts.dart';
+import '../../common/widgets/personal_display_settings.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
@@ -15,18 +17,29 @@ import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../common.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
+import '../../common/widgets/personal_devices.dart';
+import '../../common/widgets/personal_device_fields.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
+import '../../models/state_model.dart' show stateGlobal;
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../widgets/personal_monitor_overview.dart';
+import '../widgets/personal_input_overlay.dart';
+import '../widgets/personal_keyboard_panel.dart';
+import '../../models/personal_session.dart';
+import '../../models/personal_microphone.dart';
+import '../../utils/personal_remote.dart';
+import '../widgets/personal_remote_orientation.dart';
 
 final initText = '1' * 1024;
 
@@ -93,6 +106,23 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
+  List<String>? _officeShortcuts;
+  bool _localDialogKeyboard = false;
+  bool _editingGameLayout = false;
+  bool get _usingLocalKeyboard => _localDialogKeyboard || _editingGameLayout;
+  PersonalInputController? _personalInput;
+  QualityMonitorModel? _personalRefreshMonitor;
+  int _personalRequestedFps = 0;
+  PersonalMicrophoneController? _personalMic;
+  StreamSubscription<(SessionID, Map<String, dynamic>)>? _personalMicEvents;
+  PersonalRemoteOrientationScope? _remoteOrientation;
+  bool _personalMicSupported = false;
+  bool _showGameInput = false;
+  bool _showDirectKeyboard = false;
+  bool _pip = false;
+  bool _pipSupported = false;
+  bool _automaticPip = false;
+  String? _deviceToSwitchTo;
   String _value = '';
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
@@ -124,6 +154,43 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (isAndroid && personalMode) {
+      _personalInput = PersonalInputController(gFFI);
+      inputModel.addPersonalMouseModifiers = _personalInput!.addMouseModifiers;
+      _physicalFocusNode.addListener(_releaseHardwareKeysOnFocusLoss);
+      _textController.addListener(_handleAndroidImeCommit);
+      gFFI.ffiModel.addListener(_checkDirectKeyboardAvailability);
+      _personalRefreshMonitor = gFFI.qualityMonitorModel
+        ..addListener(_syncPersonalRequestedFps);
+      _automaticPip = bind.mainGetLocalOption(key: 'personal-auto-pip') == 'Y';
+      PersonalRemoteChannel.channel.setMethodCallHandler((call) async {
+        if (!mounted) return;
+        switch (call.method) {
+          case 'gamepad':
+            _personalInput?.hardware(Map<String, dynamic>.from(call.arguments as Map));
+          case 'release':
+            await _personalInput?.releaseAll();
+          case 'pip':
+            final enabled = call.arguments == true;
+            if (enabled) {
+              if (inputModel.isMobileRelativeMouseActive) {
+                inputModel.setRelativeMouseMode(false);
+              }
+              unawaited(_personalMic?.stop());
+            }
+            _personalInput?.active = !enabled;
+            setState(() {
+              _pip = enabled;
+              if (enabled) _showDirectKeyboard = false;
+            });
+          case 'pip_closed':
+            closeConnection();
+          case 'error':
+            _personalInput?.report(StateError(call.arguments.toString()));
+        }
+      });
+      unawaited(_attachPersonalRemote());
+    }
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -132,6 +199,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
     );
+    if (isAndroid && personalMode) {
+      _remoteOrientation = PersonalRemoteOrientationScope();
+      _attachPersonalMicrophone();
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
@@ -148,6 +219,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
     _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (_personalInput != null) unawaited(_attachPersonalRemote());
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -188,6 +260,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    _personalRefreshMonitor?.removeListener(_syncPersonalRequestedFps);
+    final orientationRestored =
+        _remoteOrientation == null ? null : _restorePersonalOrientation();
+    if (_personalMic != null) {
+      PersonalMicrophoneController.channel.setMethodCallHandler(null);
+      unawaited(_personalMicEvents?.cancel());
+      gFFI.ffiModel.removeListener(_checkPersonalMicrophonePermission);
+      _personalMic?.dispose();
+    }
+    if (_personalInput != null) {
+      inputModel.addPersonalMouseModifiers = null;
+      _physicalFocusNode.removeListener(_releaseHardwareKeysOnFocusLoss);
+      _textController.removeListener(_handleAndroidImeCommit);
+      gFFI.ffiModel.removeListener(_checkDirectKeyboardAvailability);
+      _personalInput!.dispose();
+      PersonalRemoteChannel.channel.setMethodCallHandler(null);
+      unawaited(PersonalRemoteChannel.channel.invokeMethod<void>('attach', {'active': false}).catchError((Object error) { debugPrint('Failed to detach personal controls: $error'); }));
+    }
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -223,10 +313,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // The inner logic of `on_voice_call_closed` will check if the voice call is active.
     // Only one client is considered here for now.
     gFFI.chatModel.onVoiceCallClosed("End connection");
+    final next = _deviceToSwitchTo;
+    if (orientationRestored != null) await orientationRestored;
+    final home = globalKey.currentContext;
+    if (next != null &&
+        home != null &&
+        stateGlobal.isInMainPage &&
+        gFFI.closed &&
+        gFFI.id.isEmpty) {
+      try {
+        await connect(home, next);
+      } catch (error) {
+        debugPrint('Failed to switch Android remote session: $error');
+        if (home.mounted) showToast('无法连接所选设备');
+      }
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      if (inputModel.isMobileRelativeMouseActive) {
+        inputModel.setRelativeMouseMode(false);
+      }
+      unawaited(_personalMic?.stop(requestingPermission: false));
+    }
+    if (_personalInput != null) {
+      _personalInput!.active = state == AppLifecycleState.resumed && !_pip;
+      _checkDirectKeyboardAvailability();
+      if (state != AppLifecycleState.resumed) unawaited(_personalInput!.releaseAll());
+    }
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
     }
@@ -236,6 +352,158 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   // When swithing from other app to this app, try to sync clipboard.
   void trySyncClipboard() {
     gFFI.invokeMethod("try_sync_clipboard");
+  }
+
+  Future<void> _attachPersonalRemote() async {
+    try {
+      final rect = gFFI.ffiModel.pi.getDisplayRect(gFFI.ffiModel.pi.currentDisplay);
+      final supported = await PersonalRemoteChannel.channel.invokeMethod<bool>('attach', {
+        'active': true, 'width': rect?.width.toInt() ?? 1920,
+        'height': rect?.height.toInt() ?? 1080, 'automatic': _automaticPip,
+        'requestedFps': _personalRequestedFps,
+      });
+      if (mounted) setState(() => _pipSupported = supported == true);
+    } catch (error) { _personalInput?.report(error); }
+  }
+
+  void _syncPersonalRequestedFps() {
+    final fps = _personalRefreshMonitor?.data.requestedFps ?? 0;
+    if (fps == _personalRequestedFps) return;
+    _personalRequestedFps = fps;
+    unawaited(PersonalRemoteChannel.channel.invokeMethod<void>('refresh', fps)
+        .catchError((Object error) {
+      debugPrint('Failed to request personal display refresh: $error');
+    }));
+  }
+
+  void _attachPersonalMicrophone() {
+    final activeSession = sessionId;
+    final microphone = PersonalMicrophoneController(
+      command: (run, enabled) => bind.sessionSetFlutterOption(
+        sessionId: activeSession,
+        k: 'personal-session-command',
+        v: jsonEncode({'op': 'microphone', 'run': run, 'enabled': enabled}),
+      ),
+      report: _reportPersonalMicrophone,
+    );
+    _personalMic = microphone;
+    gFFI.ffiModel.addListener(_checkPersonalMicrophonePermission);
+    _personalMicEvents = personalSessionEvents.stream.listen((event) {
+      if (event.$1 == activeSession) unawaited(microphone.onPeerEvent(event.$2));
+    });
+    PersonalMicrophoneController.channel.setMethodCallHandler((call) async {
+      if (!mounted || call.method != 'stopped') return;
+      final args = call.arguments as Map;
+      microphone.fail(args['run'] as int, 'error', args['message'] as String);
+    });
+    unawaited(PersonalMicrophoneController.channel
+        .invokeMethod<bool>('supported')
+        .then((supported) {
+      if (mounted) setState(() => _personalMicSupported = supported == true);
+    }).catchError((Object error) {
+      debugPrint('Failed to check virtual microphone support: $error');
+    }));
+  }
+
+  bool get _canUsePersonalMicrophone =>
+      !gFFI.closed &&
+      gFFI.ffiModel.keyboard &&
+      !gFFI.ffiModel.viewOnly &&
+      gFFI.ffiModel.permissions['audio'] != false;
+
+  void _checkPersonalMicrophonePermission() {
+    if (!_canUsePersonalMicrophone) unawaited(_personalMic?.stop());
+  }
+
+  void _togglePersonalMicrophone() {
+    final microphone = _personalMic;
+    if (microphone == null) return;
+    if (microphone.enabled) {
+      unawaited(microphone.stop());
+    } else if (!_canUsePersonalMicrophone) {
+      showToast('此会话没有远控和音频权限');
+    } else if (gFFI.chatModel.voiceCallStatus.value != VoiceCallStatus.notStarted) {
+      showToast('请先结束 RustDesk 语音通话');
+    } else {
+      unawaited(microphone.start());
+    }
+  }
+
+  void _reportPersonalMicrophone(String state, String message) {
+    if (!mounted) return;
+    if (state != 'missing_driver' && state != 'settings') {
+      showToast(message);
+      return;
+    }
+    final driver = state == 'missing_driver';
+    unawaited(showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('虚拟麦克风'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+          TextButton(
+            onPressed: () async {
+              Navigator.pop(context);
+              try {
+                if (driver) {
+                  final opened = await launchUrl(
+                    Uri.parse('https://vb-audio.com/Cable/'),
+                    mode: LaunchMode.externalApplication,
+                  );
+                  if (!opened) throw StateError('无法打开 VB-CABLE 官方页面');
+                } else {
+                  await PersonalMicrophoneController.channel.invokeMethod<void>('settings');
+                }
+              } catch (error) {
+                debugPrint('Failed to open microphone setup: $error');
+                if (mounted) showToast(driver ? '无法打开驱动页面' : '无法打开应用设置');
+              }
+            },
+            child: Text(driver ? '打开官网' : '打开应用设置'),
+          ),
+        ],
+      ),
+    ));
+  }
+
+  Future<void> _choosePersonalOrientation() async {
+    final scope = _remoteOrientation;
+    if (scope == null || !mounted) return;
+    final orientation = await showDialog<PersonalRemoteOrientation>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('屏幕方向'),
+        children: [
+          for (final option in PersonalRemoteOrientation.values)
+            RadioListTile<PersonalRemoteOrientation>(
+              title: Text(option.label),
+              value: option,
+              groupValue: scope.selected,
+              onChanged: (choice) => Navigator.pop(context, choice),
+            ),
+        ],
+      ),
+    );
+    if (orientation == null || !mounted) return;
+    try {
+      await scope.select(orientation);
+    } catch (error) {
+      debugPrint('Failed to set remote screen orientation: $error');
+      if (mounted) showToast('无法设置屏幕方向');
+    }
+  }
+
+  Future<void> _restorePersonalOrientation() async {
+    try {
+      await _remoteOrientation?.restore();
+    } catch (error) {
+      debugPrint('Failed to restore screen orientation: $error');
+    }
   }
 
   bool _shouldGateKeyboardForWayland() {
@@ -286,12 +554,18 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    if (_usingLocalKeyboard) return;
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
       if (gFFI.chatModel.chatWindowOverlayEntry == null &&
           gFFI.ffiModel.pi.version.isNotEmpty) {
         gFFI.invokeMethod("enable_soft_keyboard", false);
+      }
+      if (isAndroid && _mobileFocusNode.hasPrimaryFocus) {
+        _timer?.cancel();
+        _showEdit = false;
+        _physicalFocusNode.requestFocus();
       }
 
       // Workaround for iOS: physical keyboard input fails after virtual keyboard is hidden
@@ -419,7 +693,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   // handle mobile virtual keyboard
   void handleSoftKeyboardInput(String newValue) {
-    if (!inputModel.keyboardInputAllowed) {
+    if (!inputModel.keyboardInputAllowed ||
+        !inputModel.keyboardPerm ||
+        inputModel.isViewOnly ||
+        _usingLocalKeyboard ||
+        _pip) {
       return;
     }
     if (isIOS) {
@@ -427,6 +705,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     } else {
       _handleNonIOSSoftKeyboardInput(newValue);
     }
+  }
+
+  void _handleAndroidImeCommit() {
+    if (gFFI.ffiModel.pi.platform != kPeerPlatformWindows ||
+        !_mobileFocusNode.hasPrimaryFocus) {
+      return;
+    }
+    final value = _textController.value;
+    if (value.isComposingRangeValid && !value.composing.isCollapsed) return;
+    handleSoftKeyboardInput(value.text);
   }
 
   void inputChar(String char) {
@@ -469,7 +757,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // destroy first, so that our _value trick can work
     _value = initText;
     _textController.text = _value;
-    setState(() => _showEdit = false);
+    setState(() {
+      _showDirectKeyboard = false;
+      _showEdit = false;
+    });
     _timer?.cancel();
     _timer = Timer(kMobileDelaySoftKeyboard, () {
       // show now, and sleep a while to requestFocus to
@@ -484,17 +775,88 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  Widget _bottomWidget() {
+    if (_pip) return const Offstage();
+    if (_showGestureHelp) return getGestureHelp();
+    if (!_showBar || gFFI.ffiModel.pi.displays.isEmpty) return const Offstage();
+    final shortcuts = _officeShortcuts;
+    if (shortcuts == null ||
+        !_canUseOfficeShortcuts(context.watch<FfiModel>()) ||
+        keyboardVisibilityController.isVisible) {
+      return getBottomAppBar();
+    }
+    return BottomAppBar(
+      elevation: 10,
+      color: Theme.of(context).colorScheme.surfaceContainer,
+      child: PersonalOfficeShortcutBar(
+        shortcuts: shortcuts,
+        onPressed: (shortcut) async {
+          try {
+            await sendPersonalOfficeShortcut(widget.id, shortcut, gFFI);
+          } catch (error) {
+            debugPrint('Failed to send office shortcut: $error');
+            if (mounted) showToast('发送快捷键失败');
+          }
+        },
+        onEdit: () => _editOfficeShortcuts(shortcuts),
+        onClose: () => setState(() => _officeShortcuts = null),
+      ),
+    );
+  }
+
+  bool _canUseOfficeShortcuts(FfiModel model) =>
+      isAndroid &&
+      personalMode &&
+      model.pi.platform == kPeerPlatformWindows &&
+      model.keyboard &&
+      !model.viewOnly;
+
+  Future<T?> _withLocalKeyboard<T>(Future<T?> Function() show) async {
+    if (_localDialogKeyboard) return null;
+    _localDialogKeyboard = true;
+    _timer?.cancel();
+    final activeSession = sessionId;
+    try {
+      await _personalInput?.setLocalGamepadInput(_usingLocalKeyboard);
+      await gFFI.invokeMethod('enable_soft_keyboard', true);
+      if (!mounted || sessionId != activeSession) return null;
+      return await show();
+    } finally {
+      _localDialogKeyboard = false;
+      if (mounted && sessionId == activeSession) {
+        unawaited(_personalInput?.setLocalGamepadInput(_usingLocalKeyboard));
+        _disableAndroidSoftKeyboard();
+        _physicalFocusNode.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _editOfficeShortcuts(List<String> shortcuts) async {
+    final activeSession = sessionId;
+    try {
+      final edited = await _withLocalKeyboard(
+          () => editPersonalOfficeShortcuts(context, widget.id, shortcuts));
+      if (edited != null && mounted && sessionId == activeSession) {
+        setState(() => _officeShortcuts = edited);
+      }
+    } catch (error) {
+      debugPrint('Failed to edit office shortcuts: $error');
+      if (mounted) showToast('保存快捷键失败');
+    }
+  }
+
+  Future<void> _editPersonalDisplay({bool extension = false}) async {
+    await _withLocalKeyboard<void>(
+        () => showPersonalDisplaySettings(context, gFFI, extension: extension));
+  }
 
   @override
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final showActionButton = !_pip &&
+        !_showDirectKeyboard &&
+        (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -547,7 +909,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       : Offstage(),
                 ],
               )),
-          body: Obx(
+          body: _withPersonalMicrophone(_withPersonalInput(Obx(
             () => getRawPointerAndKeyBody(Overlay(
               initialEntries: [
                 OverlayEntry(builder: (context) {
@@ -566,14 +928,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
+                              final hasPhysicalMouse =
+                                  inputModel.isPhysicalMouse.value;
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      ),
+                                child: Obx(() {
+                                  final relativeMouse =
+                                      inputModel.relativeMouseMode.value;
+                                  final body = getBodyForMobile();
+                                  if (hasPhysicalMouse && !relativeMouse) {
+                                    return body;
+                                  }
+                                  return RawTouchGestureDetectorRegion(
+                                    child: body,
+                                    ffi: gFFI,
+                                  );
+                                }),
                               );
                             }),
                           ),
@@ -581,12 +951,104 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 })
               ],
             )),
-          )),
+          )))),
     );
   }
 
-  bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,
-      remoteFocused: _physicalFocusNode.hasPrimaryFocus, inputModel: inputModel);
+  Widget _withPersonalMicrophone(Widget child) {
+    final microphone = _personalMic;
+    if (microphone == null || _pip) return child;
+    return ListenableBuilder(
+      listenable: microphone,
+      child: child,
+      builder: (context, child) => Stack(
+        fit: StackFit.expand,
+        children: [
+          child!,
+          if (microphone.enabled)
+            Positioned(
+              top: 8,
+              left: 8,
+              child: SafeArea(
+                child: ActionChip(
+                  avatar: const Icon(Icons.mic, size: 18),
+                  label: Text(microphone.state == PersonalMicState.active
+                      ? '麦克风传输中'
+                      : '正在开启麦克风'),
+                  tooltip: '关闭虚拟麦克风',
+                  onPressed: () => unawaited(microphone.stop()),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _withPersonalInput(Widget child) {
+    final input = _personalInput;
+    if (input == null) return child;
+    return AnimatedBuilder(animation: input, builder: (context, _) {
+      return Stack(children: [
+        Positioned.fill(child: child),
+        if (_showGameInput && !_pip)
+          Positioned.fill(child: PersonalInputOverlay(controller: input,
+            onClose: () { unawaited(input.releaseAll()); setState(() => _showGameInput = false); },
+            onLayoutEditing: (editing) {
+              _editingGameLayout = editing;
+              unawaited(input.setLocalGamepadInput(_usingLocalKeyboard));
+            },
+            withLocalKeyboard: _withLocalKeyboard)),
+        if (_showDirectKeyboard && _canUseDirectKeyboard)
+          Positioned.fill(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: PersonalKeyboardPanel(
+                controller: input,
+                onClose: _closeDirectKeyboard,
+              ),
+            ),
+          ),
+        if (!_showGameInput && input.error != null && !_pip)
+          Positioned(left: 8, right: 8, bottom: 8, child: Material(
+            color: Theme.of(context).colorScheme.errorContainer,
+            child: Row(children: [Expanded(child: Padding(padding: const EdgeInsets.all(8), child: Text(input.error!))),
+              IconButton(tooltip: '关闭提示', onPressed: input.clearError, icon: const Icon(Icons.close))]))),
+      ]);
+    });
+  }
+
+  bool get _remoteKeyboardFocused => _physicalFocusNode.hasPrimaryFocus &&
+      !_usingLocalKeyboard &&
+      !_pip;
+
+  bool _handleLocalKeyEvent(KeyEvent event) {
+    if (_personalInput?.scanCodesAvailable == true) return false;
+    return handleMobileLocalKeyEvent(event,
+        remoteFocused: _remoteKeyboardFocused, inputModel: inputModel);
+  }
+
+  void _releaseHardwareKeysOnFocusLoss() {
+    final input = _personalInput;
+    if (_remoteKeyboardFocused || input?.scanCodesAvailable != true) return;
+    unawaited(input?.releaseHardwareKeys());
+    inputModel.resetModifiers();
+  }
+
+  KeyEventResult _handleRemoteKeyEvent(FocusNode _, KeyEvent event) {
+    final input = _personalInput;
+    if (input == null || gFFI.ffiModel.pi.platform != kPeerPlatformWindows) {
+      return inputModel.handleKeyEvent(event);
+    }
+    if (!_remoteKeyboardFocused) return KeyEventResult.ignored;
+    if (!input.scanCodesAvailable) return inputModel.handleKeyEvent(event);
+    if (input.handleHardwareKey(event, remoteFocused: true)) {
+      return KeyEventResult.handled;
+    }
+    return inputModel.isViewOnly
+        ? inputModel.handleKeyEvent(event)
+        : KeyEventResult.ignored;
+  }
 
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
@@ -598,108 +1060,140 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       child: gFFI.ffiModel.pi.isSet.isTrue
           ? RawKeyFocusScope(
               focusNode: _physicalFocusNode,
+              onKeyEvent: _personalInput == null ? null : _handleRemoteKeyEvent,
               inputModel: inputModel,
               child: child)
           : child,
     );
   }
 
+  bool get _canUseDirectKeyboard {
+    final input = _personalInput;
+    return input != null &&
+        !_pip &&
+        input.allowed &&
+        gFFI.ffiModel.waitForFirstImage.isFalse &&
+        input.scanCodesAvailable;
+  }
+
+  void _checkDirectKeyboardAvailability() {
+    if (_showDirectKeyboard && !_canUseDirectKeyboard) _closeDirectKeyboard();
+  }
+
+  void _closeDirectKeyboard() {
+    setState(() => _showDirectKeyboard = false);
+  }
+
+  void _toggleDirectKeyboard() {
+    if (_showDirectKeyboard) {
+      _closeDirectKeyboard();
+      return;
+    }
+    if (!_canUseDirectKeyboard) return;
+    _timer?.cancel();
+    _mobileFocusNode.unfocus();
+    _disableAndroidSoftKeyboard();
+    _physicalFocusNode.requestFocus();
+    setState(() {
+      _showEdit = false;
+      _showGameInput = false;
+      _showDirectKeyboard = true;
+    });
+  }
+
   Widget getBottomAppBar() {
     final ffiModel = Provider.of<FfiModel>(context);
+    final showDirectKeyboardButton = _canUseDirectKeyboard;
+    final keyboardButton = IconButton(
+      color: Colors.white,
+      icon: const Icon(Icons.keyboard),
+      tooltip: translate('Keyboard'),
+      onPressed: openKeyboard,
+    );
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          color: Colors.white,
+          icon: const Icon(Icons.clear),
+          onPressed: () => clientClose(sessionId, gFFI),
+        ),
+        IconButton(
+          color: Colors.white,
+          icon: const Icon(Icons.tv),
+          onPressed: () {
+            setState(() => _showEdit = false);
+            showOptions(context, widget.id, gFFI.dialogManager,
+                onEditPersonalQuality: () => _withLocalKeyboard<void>(
+                    () => personalSessionQualityDialog(context, gFFI)),
+                onEditExtensionDisplay: () => _editPersonalDisplay(extension: true),
+                extensionMode: widget.loginMethod == 'personal-extension');
+          },
+        ),
+        if (!isWebDesktop && !ffiModel.viewOnly && ffiModel.keyboard) ...[
+          if (!showDirectKeyboardButton) keyboardButton,
+          if (ffiModel.isPeerAndroid)
+            IconButton(
+              color: Colors.white,
+              icon: const Icon(Icons.build),
+              onPressed: () => gFFI.dialogManager
+                  .toggleMobileActionsOverlay(ffi: gFFI),
+            )
+          else
+            IconButton(
+              color: Colors.white,
+              icon: Icon(ffiModel.touchMode ? Icons.touch_app : Icons.mouse),
+              onPressed: () =>
+                  setState(() => _showGestureHelp = !_showGestureHelp),
+            ),
+        ],
+        if (!isWeb)
+          futureBuilder(
+            future: gFFI.invokeMethod('get_value', 'KEY_IS_SUPPORT_VOICE_CALL'),
+            hasData: (isSupportVoiceCall) => IconButton(
+              color: Colors.white,
+              icon: isAndroid && isSupportVoiceCall
+                  ? SvgPicture.asset('assets/chat.svg',
+                      colorFilter: const ColorFilter.mode(
+                          Colors.white, BlendMode.srcIn))
+                  : const Icon(Icons.message),
+              onPressed: () => isAndroid && isSupportVoiceCall
+                  ? showChatOptions(widget.id)
+                  : onPressedTextChat(widget.id),
+            ),
+          ),
+        IconButton(
+          color: Colors.white,
+          icon: const Icon(Icons.more_vert),
+          onPressed: () {
+            setState(() => _showEdit = false);
+            showActions(widget.id);
+          },
+        ),
+      ],
+    );
+    final collapse = Obx(() => IconButton(
+          color: Colors.white,
+          icon: const Icon(Icons.expand_more),
+          onPressed: ffiModel.waitForFirstImage.isTrue
+              ? null
+              : () => setState(() => _showBar = !_showBar),
+        ));
     return BottomAppBar(
       elevation: 10,
       color: MyTheme.accent,
-      child: Row(
-        mainAxisSize: MainAxisSize.max,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: <Widget>[
-          Row(
-              children: <Widget>[
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.clear),
-                      onPressed: () {
-                        clientClose(sessionId, gFFI);
-                      },
-                    ),
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.tv),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showOptions(context, widget.id, gFFI.dialogManager);
-                      },
-                    )
-                  ] +
-                  (isWebDesktop || ffiModel.viewOnly || !ffiModel.keyboard
-                      ? []
-                      : gFFI.ffiModel.isPeerAndroid
-                          ? [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: const Icon(Icons.build),
-                                onPressed: () => gFFI.dialogManager
-                                    .toggleMobileActionsOverlay(ffi: gFFI),
-                              )
-                            ]
-                          : [
-                              IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
-                              IconButton(
-                                color: Colors.white,
-                                icon: Icon(gFFI.ffiModel.touchMode
-                                    ? Icons.touch_app
-                                    : Icons.mouse),
-                                onPressed: () => setState(
-                                    () => _showGestureHelp = !_showGestureHelp),
-                              ),
-                            ]) +
-                  (isWeb
-                      ? []
-                      : <Widget>[
-                          futureBuilder(
-                              future: gFFI.invokeMethod(
-                                  "get_value", "KEY_IS_SUPPORT_VOICE_CALL"),
-                              hasData: (isSupportVoiceCall) => IconButton(
-                                    color: Colors.white,
-                                    icon: isAndroid && isSupportVoiceCall
-                                        ? SvgPicture.asset('assets/chat.svg',
-                                            colorFilter: ColorFilter.mode(
-                                                Colors.white, BlendMode.srcIn))
-                                        : Icon(Icons.message),
-                                    onPressed: () =>
-                                        isAndroid && isSupportVoiceCall
-                                            ? showChatOptions(widget.id)
-                                            : onPressedTextChat(widget.id),
-                                  ))
-                        ]) +
-                  [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
-                    ),
-                  ]),
-          Obx(() => IconButton(
-                color: Colors.white,
-                icon: Icon(Icons.expand_more),
-                onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
-                    ? null
-                    : () {
-                        setState(() => _showBar = !_showBar);
-                      },
-              )),
-        ],
-      ),
+      child: showDirectKeyboardButton
+          ? PersonalKeyboardToolbar(
+              otherActions: actions,
+              systemKeyboard: keyboardButton,
+              collapse: collapse,
+              open: _showDirectKeyboard,
+              onToggle: _toggleDirectKeyboard,
+            )
+          : Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [actions, collapse],
+            ),
     );
   }
 
@@ -709,6 +1203,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       !gFFI.inputModel.relativeMouseMode.value;
 
   Widget getBodyForMobile() {
+    if (_pip) {
+      final image = Provider.of<ImageModel>(context);
+      if (image.androidTextureId != null) return Center(child: AspectRatio(
+        aspectRatio: image.androidTextureWidth / image.androidTextureHeight,
+        child: Texture(textureId: image.androidTextureId!)));
+      return Center(child: RawImage(image: image.image, fit: BoxFit.contain));
+    }
     return Container(
         color: MyTheme.canvasColor,
         child: Stack(children: () {
@@ -754,7 +1255,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       //      2. The button will trigger `onKeyEvent` if the text field is empty.
                       // ko/zh/ja input method: the button will trigger `onKeyEvent`
                       //                     and the event will not popup if `KeyEventResult.handled` is returned.
-                      onChanged: handleSoftKeyboardInput,
+                      onChanged: _personalInput != null &&
+                              gFFI.ffiModel.pi.platform == kPeerPlatformWindows
+                          ? null
+                          : handleSoftKeyboardInput,
                     ).workaroundFreezeLinuxMint(),
             ),
           ];
@@ -789,22 +1293,62 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   List<TTextMenu> _getMobileActionMenus() {
-    if (isAndroid && personalMode && gFFI.ffiModel.pi.platform == kPeerPlatformWindows &&
-        gFFI.ffiModel.keyboard && !gFFI.ffiModel.viewOnly) {
-      return [
+    final actions = <TTextMenu>[
+      if (_remoteOrientation != null)
+        TTextMenu(child: const Text('屏幕方向'), onPressed: _choosePersonalOrientation),
+      if (_personalMicSupported &&
+          gFFI.ffiModel.pi.platformAdditions['personal_virtual_mic'] == true)
+        TTextMenu(
+          child: Text(_personalMic?.enabled == true ? '关闭虚拟麦克风' : '开启虚拟麦克风'),
+          onPressed: _togglePersonalMicrophone,
+        ),
+      if (_personalInput != null && gFFI.ffiModel.pi.platformAdditions['personal_session'] == true && gFFI.ffiModel.keyboard && !gFFI.ffiModel.viewOnly)
+        TTextMenu(child: const Text('游戏按键'), onPressed: () => setState(() {
+          _showDirectKeyboard = false;
+          _showGameInput = !_showGameInput;
+        })),
+      if (_pipSupported) ...[
+        TTextMenu(child: const Text('进入画中画'), onPressed: () async { try { await _personalInput?.releaseAll(); await PersonalRemoteChannel.channel.invokeMethod<void>('pip'); } catch (error) { _personalInput?.report(error); } }),
+        TTextMenu(child: Text(_automaticPip ? '关闭后台自动小窗' : '开启后台自动小窗'), onPressed: () async { try { final enabled = !_automaticPip; await PersonalRemoteChannel.channel.invokeMethod<void>('automatic', enabled); await bind.mainSetLocalOption(key: 'personal-auto-pip', value: enabled ? 'Y' : 'N'); if (mounted) setState(() => _automaticPip = enabled); } catch (error) { _personalInput?.report(error); } }),
+      ],
+      if (_personalInput != null)
+        TTextMenu(child: const Text('视频解码方式'), onPressed: () async {
+          final selected = await showDialog<String>(context: context, builder: (context) => SimpleDialog(title: const Text('视频解码方式'), children: [
+            SimpleDialogOption(onPressed: () => Navigator.pop(context, ''), child: const Text('自动：优先硬解直接显示纹理')),
+            SimpleDialogOption(onPressed: () => Navigator.pop(context, 'software'), child: const Text('使用原有 RAM 解码路径')),
+          ]));
+          if (selected != null) {
+            try { await bind.mainSetLocalOption(key: 'personal-android-decoder', value: selected); showToast('解码方式将在下次连接生效'); }
+            catch (error) { _personalInput?.report(error); }
+          }
+        }),
+      if (isAndroid && personalMode)
+        TTextMenu(
+          child: const Text('切换设备'),
+          onPressed: _switchPersonalDevice,
+        ),
+    ];
+    if (_canUseOfficeShortcuts(gFFI.ffiModel)) {
+      actions.add(
         TTextMenu(
           child: const Text('办公快捷键'),
-          onPressed: () => showPersonalOfficeShortcuts(context, widget.id, gFFI),
+          onPressed: () {
+            if (!mounted) return;
+            setState(
+                () => _officeShortcuts = loadPersonalOfficeShortcuts(widget.id));
+          },
         ),
-      ];
+      );
+      return actions;
     }
     if (gFFI.ffiModel.pi.platform != kPeerPlatformAndroid ||
         !gFFI.ffiModel.keyboard) {
-      return [];
+      return actions;
     }
     final enabled = versionCmp(gFFI.ffiModel.pi.version, '1.2.7') >= 0;
-    if (!enabled) return [];
+    if (!enabled) return actions;
     return [
+      ...actions,
       TTextMenu(
         child: Text(translate('Back')),
         onPressed: () => gFFI.inputModel.onMobileBack(),
@@ -832,44 +1376,61 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     ];
   }
 
-  void showActions(String id) async {
-    final size = MediaQuery.of(context).size;
-    final x = 120.0;
-    final y = size.height;
-    final mobileActionMenus = _getMobileActionMenus();
-    final menus = toolbarControls(context, id, gFFI);
+  Future<void> _switchPersonalDevice() async {
+    final activeSession = sessionId;
+    final String? selected;
+    try {
+      selected = await _withLocalKeyboard(() => showModalBottomSheet<String>(
+            context: context,
+            useSafeArea: true,
+            isScrollControlled: true,
+            builder: (context) => Padding(
+              padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(context).bottom),
+              child: FractionallySizedBox(
+                heightFactor: 0.8,
+                child: Column(
+                  children: [
+                    const ListTile(
+                      title: Text('切换设备'),
+                      subtitle: Text('选择设备后会结束当前远控会话'),
+                    ),
+                    Expanded(child: PersonalDevices(switchFrom: widget.id)),
+                  ],
+                ),
+              ),
+            ),
+          ));
+    } catch (error) {
+      debugPrint('Failed to open the personal device picker: $error');
+      if (mounted) showToast('无法打开设备列表');
+      return;
+    }
+    if (selected == null ||
+        !mounted ||
+        sessionId != activeSession ||
+        gFFI.id != widget.id ||
+        gFFI.closed) {
+      return;
+    }
+    _deviceToSwitchTo = selected;
+    closeConnection();
+  }
 
-    final List<PopupMenuEntry<int>> more = [
-      ...mobileActionMenus
-          .asMap()
-          .entries
-          .map((e) =>
-              PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
-          .toList(),
-      if (mobileActionMenus.isNotEmpty) PopupMenuDivider(),
-      ...menus
-          .asMap()
-          .entries
-          .map((e) => PopupMenuItem<int>(
-              child: e.value.getChild(),
-              value: e.key + mobileActionMenus.length))
-          .toList(),
-    ];
-    () async {
-      var index = await showMenu(
-        context: context,
-        position: RelativeRect.fromLTRB(x, y, x, y),
-        items: more,
-        elevation: 8,
-      );
-      if (index != null) {
-        if (index < mobileActionMenus.length) {
-          mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
-          menus[index - mobileActionMenus.length].onPressed?.call();
-        }
+  void showActions(String id) async {
+    final mobileActionMenus = _getMobileActionMenus();
+    final menus = toolbarControls(context, id, gFFI,
+        onPersonalDisplaySettings: isAndroid ? _editPersonalDisplay : null);
+    final index = await showMobileRemoteActionsMenu(
+        context, gFFI, mobileActionMenus, menus,
+        android: isAndroid);
+    if (index != null) {
+      if (index < mobileActionMenus.length) {
+        mobileActionMenus[index].onPressed?.call();
+      } else if (index < mobileActionMenus.length + menus.length) {
+        menus[index - mobileActionMenus.length].onPressed?.call();
       }
-    }();
+    }
   }
 
   void _registerMobileChatShortcut() {
@@ -887,7 +1448,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   showChatOptions(String id) async {
-    onPressVoiceCall() => bind.sessionRequestVoiceCall(sessionId: sessionId);
+    onPressVoiceCall() {
+      if (_personalMic?.enabled == true) {
+        showToast('请先关闭虚拟麦克风');
+        return;
+      }
+      bind.sessionRequestVoiceCall(sessionId: sessionId);
+    }
     onPressEndVoiceCall() => bind.sessionCloseVoiceCall(sessionId: sessionId);
 
     makeTextMenu(String label, Widget icon, VoidCallback onPressed,
@@ -1231,6 +1798,14 @@ class ImagePaint extends StatelessWidget {
       }
     }
     final adjust = c.getAdjustY();
+    if (m.androidTextureId != null) {
+      return ClipRect(child: Stack(children: [Positioned(
+        left: (c.x / s).truncateToDouble() * s,
+        top: ((c.y + adjust) / s).truncateToDouble() * s,
+        width: m.androidTextureWidth * s, height: m.androidTextureHeight * s,
+        child: Texture(textureId: m.androidTextureId!, filterQuality: FilterQuality.medium),
+      )]));
+    }
     return CustomPaint(
       painter: ImagePainter(
           image: m.image, x: c.x / s, y: (c.y + adjust) / s, scale: s),
@@ -1289,19 +1864,88 @@ class CursorPaint extends StatelessWidget {
   }
 }
 
+Future<int?> showMobileRemoteActionsMenu(BuildContext context, FFI ffi,
+    List<TTextMenu> mobileActionMenus, List<TTextMenu> menus,
+    {required bool android}) {
+  final y = MediaQuery.of(context).size.height;
+  const x = 120.0;
+  final connectionDetails =
+      android && personalMode && ffi.connType == ConnType.defaultConn
+          ? toolbarQualityMonitorToggle(ffi, const Text('显示连接详情'))
+          : null;
+
+  return showMenu<int>(
+    context: context,
+    position: RelativeRect.fromLTRB(x, y, x, y),
+    items: [
+      if (connectionDetails != null)
+        CheckedPopupMenuItem<int>(
+          checked: connectionDetails.value,
+          onTap: () {
+            if (ffi.closed) return;
+            connectionDetails.onChanged?.call(!connectionDetails.value);
+          },
+          child: connectionDetails.child,
+        ),
+      for (final e in mobileActionMenus.asMap().entries)
+        PopupMenuItem<int>(child: e.value.getChild(), value: e.key),
+      if (mobileActionMenus.isNotEmpty) const PopupMenuDivider(),
+      for (final e in menus.asMap().entries)
+        PopupMenuItem<int>(
+            child: e.value.getChild(),
+            value: e.key + mobileActionMenus.length),
+    ],
+    elevation: 8,
+  );
+}
+
 void showOptions(
-    BuildContext context, String id, OverlayDialogManager dialogManager) async {
+    BuildContext context, String id, OverlayDialogManager dialogManager,
+    {required VoidCallback onEditExtensionDisplay,
+    required VoidCallback onEditPersonalQuality,
+    bool extensionMode = false}) async {
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
+  final sessionId = gFFI.sessionId;
   final image = gFFI.ffiModel.getConnectionImageText();
   if (image != null) {
     displays.add(Padding(padding: const EdgeInsets.only(top: 8), child: image));
   }
   final privacyModeState = PrivacyModeState.find(id);
-  if (pi.displays.length > 1 &&
+  final canSwitchDisplays = pi.displays.length > 1 &&
       pi.currentDisplay != kAllDisplayValue &&
       (privacyModeState.isEmpty ||
-          allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value))) {
+          allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value));
+  if (canSwitchDisplays && isAndroid && personalMode) {
+    final activeSession = gFFI.sessionId;
+    displays.add(Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: PersonalMonitorOverview(
+        displays: [
+          for (final display in pi.displays)
+            Rect.fromLTWH(
+              display.x,
+              display.y,
+              display.width.toDouble(),
+              display.height.toDouble(),
+            ),
+        ],
+        currentDisplay: pi.currentDisplay,
+        onSelected: (index) {
+          if (gFFI.closed ||
+              gFFI.sessionId != activeSession ||
+              index == pi.currentDisplay ||
+              index >= pi.displays.length ||
+              (privacyModeState.isNotEmpty &&
+                  !allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value))) {
+            return;
+          }
+          openMonitorInTheSameTab(index, gFFI, pi);
+          dialogManager.dismissAll();
+        },
+      ),
+    ));
+  } else if (canSwitchDisplays) {
     final cur = pi.currentDisplay;
     final children = <Widget>[];
     final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
@@ -1353,6 +1997,14 @@ void showOptions(
   List<TToggleMenu> cursorToggles = await toolbarCursor(context, id, gFFI);
   List<TToggleMenu> displayToggles =
       await toolbarDisplayToggle(context, id, gFFI);
+  final dataSaver = personalMode &&
+          isAndroid &&
+          gFFI.connType == ConnType.defaultConn &&
+          (pi.platformAdditions['personal_lan_high_bitrate'] == true ||
+              pi.platformAdditions['personal_max_fps'] is int)
+      ? await bind.sessionGetPeerOption(
+          sessionId: sessionId, name: personalDataSaverOption)
+      : null;
   if (isMobile) {
     displayToggles.insert(
         0,
@@ -1371,7 +2023,7 @@ void showOptions(
     }
   }
 
-  dialogManager.show((setState, close, context) {
+  dialogManager.show<VoidCallback>((setState, close, context) {
     var viewStyle =
         (viewStyleRadios.isNotEmpty ? viewStyleRadios[0].groupValue : '').obs;
     var imageQuality =
@@ -1402,11 +2054,28 @@ void showOptions(
             imageQuality.value,
             e.onChanged != null
                 ? (v) {
+                    if (v == kRemoteImageQualityCustom && isAndroid && personalMode) {
+                      close(onEditPersonalQuality);
+                      return;
+                    }
                     e.onChanged?.call(v);
                     if (v != null) imageQuality.value = v;
                   }
                 : null)),
       const Divider(color: MyTheme.border),
+      if (dataSaver != null)
+        ListenableBuilder(
+          listenable: gFFI.qualityMonitorModel,
+          builder: (_, __) => PersonalDataSaverField(
+            value: dataSaver,
+            activePolicy: gFFI.qualityMonitorModel.personalStreamPolicy,
+            onChanged: (value) {
+              if (gFFI.closed || gFFI.sessionId != sessionId) return;
+              bind.sessionPeerOption(
+                  sessionId: sessionId, name: personalDataSaverOption, value: value);
+            },
+          ),
+        ),
       for (var e in codecRadios)
         Obx(() => getRadio<String>(
             e.child,
@@ -1471,16 +2140,14 @@ void showOptions(
     }
 
     var popupDialogMenus = List<Widget>.empty(growable: true);
-    final resolution = getResolutionMenu(gFFI, id);
+    final resolution = getResolutionMenu(context, gFFI, id,
+        onEditExtensionDisplay: onEditExtensionDisplay, extensionMode: extensionMode);
     if (resolution != null) {
       popupDialogMenus.add(ListTile(
         contentPadding: EdgeInsets.zero,
         visualDensity: VisualDensity.compact,
         title: resolution.child,
-        onTap: () {
-          close();
-          resolution.onPressed?.call();
-        },
+        onTap: () => close(resolution.onPressed),
       ));
     }
     final virtualDisplayMenu = getVirtualDisplayMenu(gFFI, id);
@@ -1508,8 +2175,9 @@ void showOptions(
               toggles +
               [privacyModeWidget]),
     );
-  }, clickMaskDismiss: true, backDismiss: true).then((value) {
+  }, clickMaskDismiss: true, backDismiss: true).then((openDialog) {
     _disableAndroidSoftKeyboard();
+    openDialog?.call();
   });
 }
 
@@ -1536,27 +2204,62 @@ TTextMenu? getVirtualDisplayMenu(FFI ffi, String id) {
   );
 }
 
-TTextMenu? getResolutionMenu(FFI ffi, String id) {
+TTextMenu? getResolutionMenu(BuildContext context, FFI ffi, String id,
+    {required VoidCallback onEditExtensionDisplay, bool extensionMode = false}) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
-  final resolutions = pi.resolutions;
-  final display = pi.tryGetDisplayIfNotAllDisplay(display: pi.currentDisplay);
+  final displayIndex = pi.currentDisplay;
+  final display = pi.tryGetDisplayIfNotAllDisplay(display: displayIndex);
+  if (extensionMode && isAndroid && personalMode && ffiModel.keyboard &&
+      !ffiModel.viewOnly && pi.platformAdditions['personal_display_modes'] == true) {
+    return TTextMenu(
+      child: const Text('副屏分辨率'),
+      onPressed: onEditExtensionDisplay,
+    );
+  }
+  final extensionDisplay = extensionMode &&
+      isAndroid &&
+      personalMode &&
+      displayIndex == pi.primaryDisplay &&
+      display?.isVirtualDisplayResolution == true;
+  final resolutions = extensionDisplay
+      ? [
+          Resolution(1920, 1080),
+          Resolution(1600, 900),
+          Resolution(1280, 720),
+          Resolution(1080, 1920),
+          Resolution(720, 1280),
+        ]
+      : pi.resolutions;
 
   final visible =
       ffiModel.keyboard && (resolutions.length > 1) && display != null;
   if (!visible) return null;
 
+  final activeSession = ffi.sessionId;
+  final title = extensionDisplay ? '副屏分辨率' : translate('Resolution');
   return TTextMenu(
-    child: Text(translate("Resolution")),
+    child: Text(title),
     onPressed: () {
       ffi.dialogManager.show((setState, close, context) {
         final children = resolutions
             .map((e) => getRadio<String>(
-                  Text('${e.width}x${e.height}'),
+                  Text(extensionDisplay
+                      ? '${e.width}×${e.height} · ${e.width > e.height ? '横屏' : '竖屏'}'
+                      : '${e.width}x${e.height}'),
                   '${e.width}x${e.height}',
                   '${display.width}x${display.height}',
                   (value) {
                     close();
+                    if (extensionDisplay &&
+                        (ffi.closed ||
+                            ffi.sessionId != activeSession ||
+                            pi.currentDisplay != displayIndex ||
+                            pi.tryGetDisplayIfNotAllDisplay(display: displayIndex)
+                                    ?.isVirtualDisplayResolution !=
+                                true)) {
+                      return;
+                    }
                     bind.sessionChangeResolution(
                       sessionId: ffi.sessionId,
                       display: pi.currentDisplay,
@@ -1567,7 +2270,7 @@ TTextMenu? getResolutionMenu(FFI ffi, String id) {
                 ))
             .toList();
         return CustomAlertDialog(
-          title: Text(translate('Resolution')),
+          title: Text(title),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: children,

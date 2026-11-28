@@ -1,7 +1,15 @@
 #[cfg(windows)]
 pub(crate) mod audio;
+#[cfg(any(target_os = "android", windows, test))]
+pub(crate) mod microphone;
 mod identity;
 mod profile;
+pub(crate) mod session;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod stream_policy;
+pub(crate) mod video_filler;
+#[cfg(windows)]
+pub(crate) mod gamepad;
 
 use hbb_common::{
     anyhow::{anyhow, Context},
@@ -10,7 +18,7 @@ use hbb_common::{
     log, tcp,
     tokio::{
         self,
-        io::split,
+        io::{split, AsyncRead, AsyncWrite},
         sync::{mpsc, oneshot, watch},
         time::{self, Instant},
     },
@@ -28,7 +36,15 @@ use std::{
 };
 
 const DIRECT_BUDGET: Duration = Duration::from_secs(7);
-const GATHER_BUDGET: Duration = Duration::from_secs(3);
+pub(crate) const LEGACY_VIDEO_FPS: i32 = 144;
+pub(crate) const MAX_VIDEO_FPS: i32 = 480;
+pub(crate) const HOST_VIDEO_FPS: i32 = if cfg!(windows) {
+    MAX_VIDEO_FPS
+} else {
+    LEGACY_VIDEO_FPS
+};
+pub(crate) const DEFAULT_VIDEO_FPS_OPTION: &str = "personal-default-fps";
+pub(crate) const DATA_SAVER_OPTION: &str = "personal-data-saver";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Profile {
@@ -49,6 +65,7 @@ pub struct Grant {
     pub kind: SessionKind,
     pub relay_bitrate_kbps: Option<u32>,
     side: RelaySide,
+    trickle_ice: bool,
 }
 
 impl Grant {
@@ -60,6 +77,7 @@ impl Grant {
             peer_key,
             kind,
             side,
+            trickle_ice,
         } = reply
         else {
             bail!("Expected a personal session grant");
@@ -71,6 +89,7 @@ impl Grant {
             peer_key,
             kind,
             side,
+            trickle_ice,
             relay_bitrate_kbps: None,
         })
     }
@@ -105,6 +124,7 @@ impl Profile {
                 id: self.id.clone(),
                 token: self.token,
                 listen,
+                trickle_ice: true,
             },
         )
         .await?;
@@ -114,16 +134,13 @@ impl Profile {
         Ok((wire, roles))
     }
 
-    fn configure_ice(&self) {
-        let address = if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let value = format!("stun:{address}:{}", self.control_port);
+    fn configure_ice(wire: &network::Control) -> ResultType<()> {
+        // STUN authorization uses the signaling connection's address family.
+        let value = format!("stun:{}", wire.get_ref().0.peer_addr()?);
         if Config::get_option("ice-servers") != value {
             Config::set_option("ice-servers".to_owned(), value);
         }
+        Ok(())
     }
 }
 
@@ -187,7 +204,7 @@ pub async fn dial(
     let mut direct_endpoint = None;
     let mut reader = protocol::Reader::default();
     if !force_relay {
-        profile.configure_ice();
+        Profile::configure_ice(&wire)?;
         if let Some(pc) = initiator_ice(&mut wire, &mut reader, &grant).await? {
             pcs = Some(Pc(Some(pc)));
         }
@@ -204,7 +221,7 @@ pub async fn dial(
             },
         )
         .await?;
-        wait_direct(&mut wire, &grant).await?;
+        wait_direct(&mut wire, &mut reader, &grant).await?;
         direct_endpoint = Some(pc.take()?);
         stream
     } else {
@@ -239,23 +256,27 @@ pub async fn dial(
 }
 
 async fn initiator_ice(
-    wire: &mut network::Control,
+    wire: &mut (impl AsyncRead + AsyncWrite + Unpin),
     reader: &mut protocol::Reader,
     grant: &Grant,
 ) -> ResultType<Option<WebRTCStream>> {
     let deadline = Instant::now() + DIRECT_BUDGET;
     let mut pc = match time::timeout_at(deadline, Pc::new("")).await {
-        Ok(result) => result?,
+        Ok(Ok(pc)) => pc,
+        Ok(Err(err)) => {
+            log::info!("Personal ICE setup failed, requesting relay: {err:#}");
+            return Ok(None);
+        }
         Err(err) => {
             log::debug!("P2P setup timed out: {err}");
             return Ok(None);
         }
     };
-    let offer = match time::timeout(GATHER_BUDGET, pc.get()?.get_local_endpoint()).await {
+    let connection = pc.get()?.clone();
+    let offer = match time::timeout_at(deadline, personal_ice_endpoint(&connection, grant.trickle_ice)).await {
         Ok(Ok(offer)) => offer,
-        Ok(Err(err)) => return Err(err),
-        Err(err) => {
-            log::debug!("P2P candidate gathering timed out: {err}");
+        result => {
+            log::debug!("Personal ICE offer gathering failed, requesting relay: {result:?}");
             return Ok(None);
         }
     };
@@ -267,45 +288,102 @@ async fn initiator_ice(
         },
     )
     .await?;
-    let reply = match time::timeout_at(deadline, reader.read::<Reply>(wire)).await {
-        Ok(reply) => reply?,
-        Err(err) => {
-            log::debug!("P2P answer timed out: {err}");
-            return Ok(None);
+    // A one-shot host starts gathering only after receiving the complete offer.
+    let deadline = if grant.trickle_ice { deadline } else { Instant::now() + DIRECT_BUDGET };
+    let timer = time::sleep_until(deadline);
+    tokio::pin!(timer);
+    let mut candidates = connection.take_local_ice_rx().context("Missing local ICE candidates")?;
+    let mut pending = connection.clone();
+    let connected = pending.wait_connected(0);
+    tokio::pin!(connected);
+    let mut gathering = grant.trickle_ice;
+    let mut before_answer = Some(Vec::<String>::new());
+    let mut early_sent = 0;
+    loop {
+        tokio::select! {
+            _ = &mut timer => {
+                log::debug!("Personal ICE timed out (answer received: {}), requesting relay", before_answer.is_none());
+                return Ok(None);
+            }
+            outcome = &mut connected, if before_answer.is_none() => match outcome {
+                Ok(()) => return Ok(Some(pc.take()?)),
+                Err(err) => {
+                    log::info!("ICE could not connect, requesting relay: {err:#}");
+                    return Ok(None);
+                }
+            },
+            // Leave room in a legacy host's eight-message mailbox while it creates the answer.
+            local = candidates.recv(), if gathering && (before_answer.is_none() || early_sent < 4) => match local {
+                Some(candidate) => {
+                    if before_answer.is_some() { early_sent += 1; }
+                    send(wire, &candidate_signal(grant, candidate)).await?;
+                }
+                None => gathering = false,
+            },
+            reply = reader.read::<Reply>(wire) => match reply? {
+                Reply::Signal { session, ice: Ice::Answer(answer) }
+                    if session == grant.session && before_answer.is_some() => {
+                        connection.set_remote_endpoint(&answer).await?;
+                        for candidate in before_answer.take().unwrap_or_default() {
+                            connection.add_remote_ice_candidate(&candidate).await?;
+                        }
+                        timer.as_mut().reset(Instant::now() + DIRECT_BUDGET);
+                    }
+                Reply::Signal { session, ice: Ice::Candidate(candidate) }
+                    if session == grant.session => {
+                        if let Some(early) = before_answer.as_mut() {
+                            if !grant.trickle_ice || early.len() >= 32 {
+                                bail!("Unexpected ICE candidates before the answer");
+                            }
+                            early.push(candidate);
+                        } else {
+                            connection.add_remote_ice_candidate(&candidate).await?;
+                        }
+                    }
+                Reply::Error { reason } => return Err(reason.into()),
+                Reply::Closed { .. } => bail!("Personal session was revoked"),
+                _ => bail!("Unexpected P2P signaling message"),
+            },
         }
-    };
-    let answer = match reply {
-        Reply::Signal {
-            session,
-            ice: Ice::Answer(answer),
-        } if session == grant.session => answer,
-        Reply::Error { reason } => return Err(reason.into()),
-        Reply::Closed { .. } => bail!("Personal session was revoked"),
-        _ => bail!("Unexpected P2P answer"),
-    };
-    pc.get()?.set_remote_endpoint(&answer).await?;
-    let ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .max(1) as u64;
-    if let Err(err) = pc.get()?.wait_connected(ms).await {
-        log::info!("ICE could not connect, requesting relay: {err:#}");
-        return Ok(None);
     }
-    Ok(Some(pc.take()?))
 }
 
-async fn send(wire: &mut network::Control, request: &Request) -> ResultType<()> {
+fn candidate_signal(grant: &Grant, candidate: String) -> Request {
+    Request::Signal {
+        session: grant.session,
+        ice: Ice::Candidate(candidate),
+    }
+}
+
+async fn personal_ice_endpoint(connection: &WebRTCStream, trickle: bool) -> ResultType<String> {
+    if trickle {
+        Ok(connection.local_endpoint().to_owned())
+    } else {
+        connection.get_local_endpoint().await
+    }
+}
+
+async fn send(wire: &mut (impl AsyncWrite + Unpin), request: &Request) -> ResultType<()> {
     time::timeout(network::CONNECT_TIMEOUT, protocol::write(wire, request)).await??;
     Ok(())
 }
 
-async fn wait_direct(wire: &mut network::Control, grant: &Grant) -> ResultType<()> {
-    match time::timeout(network::CONNECT_TIMEOUT, protocol::read::<Reply>(wire)).await?? {
-        Reply::Direct { session } if session == grant.session => Ok(()),
-        Reply::Error { reason } => Err(reason.into()),
-        _ => Err(anyhow!("Personal direct session was not authorized")),
-    }
+async fn wait_direct(
+    wire: &mut network::Control,
+    reader: &mut protocol::Reader,
+    grant: &Grant,
+) -> ResultType<()> {
+    time::timeout(network::CONNECT_TIMEOUT, async {
+        loop {
+            match reader.read::<Reply>(wire).await? {
+                Reply::Signal { session, ice: Ice::Candidate(_) } if session == grant.session => {}
+                Reply::Direct { session } if session == grant.session => return Ok(()),
+                Reply::Error { reason } => return Err(reason.into()),
+                _ => bail!("Personal direct session was not authorized"),
+            }
+        }
+    })
+    .await?
 }
 
 async fn dial_relay(
@@ -359,6 +437,7 @@ async fn supervise(
             loop {
                 match time::timeout(Duration::from_secs(LEASE_SECS), protocol::read::<Reply>(&mut reader)).await?? {
                     Reply::Pong => {}
+                    Reply::Signal { session: id, ice: Ice::Candidate(_) } if id == session => {}
                     Reply::Closed { session: id } if id == session => bail!("Session was closed by the personal server"),
                     _ => bail!("Unexpected personal control message"),
                 }
@@ -410,7 +489,7 @@ fn config_host_enabled() -> bool {
 
 async fn host_loop(profile: Profile, server: crate::server::ServerPtr) -> ResultType<()> {
     let (wire, _) = profile.auth(true).await?;
-    profile.configure_ice();
+    Profile::configure_ice(&wire)?;
     let (mut reader, mut writer) = split(wire);
     let (sender, mut commands) = mpsc::channel(32);
     let mut sessions = HashMap::<SessionId, mpsc::Sender<Reply>>::new();
@@ -504,35 +583,14 @@ async fn host_session(
     let first = time::timeout(Duration::from_secs(24), events.recv())
         .await?
         .context("personal session canceled")?;
-    let mut direct = None;
-    let next = if let Reply::Signal {
+    let (next, direct) = if let Reply::Signal {
         ice: Ice::Offer(offer),
         ..
     } = first
     {
-        let attempt = responder_ice(&offer, grant, &sender);
-        tokio::pin!(attempt);
-        let mut proof_started = false;
-        let mut limit = Box::pin(time::sleep(DIRECT_BUDGET));
-        loop {
-            tokio::select! {
-                result = &mut attempt, if !proof_started => {
-                    proof_started = true;
-                    if let Ok(pc) = result {
-                        let mut stream = Stream::WebRTC(pc.clone());
-                        let pc_lease = Pc(Some(pc));
-                        identity::verify(&mut stream, grant, RelaySide::Host).await?;
-                        direct = Some((stream, pc_lease));
-                    } else if let Err(err) = result {
-                        log::info!("Personal P2P answer failed: {err:#}");
-                    }
-                }
-                _ = &mut limit, if !proof_started => { proof_started = true; }
-                next = events.recv() => break next.context("personal session canceled")?,
-            }
-        }
+        responder_ice(&offer, grant, &sender, &mut events).await?
     } else {
-        first
+        (first, None)
     };
     let mut grant = grant.clone();
     let (stream, _direct_pc) = match next {
@@ -556,13 +614,14 @@ async fn host_session(
         _ => bail!("Unexpected personal session transport"),
     };
     let addr = SocketAddr::new(grant.peer_ip, 0);
+    let session = grant.session;
     let (keep, closed) = watch::channel(false);
     let mut task = tokio::spawn(crate::server::accept_personal_connection(
         server, stream, addr, grant, closed,
     ));
     tokio::select! {
         outcome = &mut task => outcome?,
-        _ = events.recv() => {
+        _ = next_host_transport(&mut events, session) => {
             keep.send_replace(true);
             task.await?
         }
@@ -573,19 +632,213 @@ async fn responder_ice(
     offer: &str,
     grant: &Grant,
     sender: &mpsc::Sender<Request>,
-) -> ResultType<WebRTCStream> {
-    let mut pc = Pc::new(offer).await?;
-    let answer = time::timeout(GATHER_BUDGET, pc.get()?.get_local_endpoint()).await??;
+    events: &mut mpsc::Receiver<Reply>,
+) -> ResultType<(Reply, Option<(Stream, Pc)>)> {
+    let mut pc = match Pc::new(offer).await {
+        Ok(pc) => pc,
+        Err(err) => {
+            log::info!("Personal P2P answer failed: {err:#}");
+            return Ok((next_host_transport(events, grant.session).await?, None));
+        }
+    };
+    let connection = pc.get()?.clone();
+    let answer = match time::timeout(DIRECT_BUDGET, personal_ice_endpoint(&connection, grant.trickle_ice)).await {
+        Ok(Ok(answer)) => answer,
+        result => {
+            log::info!("Personal ICE answer gathering failed: {result:?}");
+            return Ok((next_host_transport(events, grant.session).await?, None));
+        }
+    };
     sender
         .send(Request::Signal {
             session: grant.session,
             ice: Ice::Answer(answer),
         })
         .await?;
-    pc.get()?
-        .wait_connected(DIRECT_BUDGET.as_millis() as u64)
-        .await?;
-    pc.take()
+    let mut candidates = connection.take_local_ice_rx().context("Missing local ICE candidates")?;
+    let mut pending = connection.clone();
+    // The controller may still be awaiting our answer over signaling. Its relay selection
+    // interrupts this wait as soon as it gives up.
+    let check_budget = if grant.trickle_ice { DIRECT_BUDGET * 2 } else { DIRECT_BUDGET };
+    let connected = pending.wait_connected(check_budget.as_millis() as u64);
+    tokio::pin!(connected);
+    let mut gathering = grant.trickle_ice;
+    loop {
+        tokio::select! {
+            outcome = &mut connected => {
+                let direct = match outcome {
+                    Ok(()) => {
+                        let mut stream = Stream::WebRTC(connection.clone());
+                        identity::verify(&mut stream, grant, RelaySide::Host).await?;
+                        Some((stream, pc))
+                    }
+                    Err(err) => {
+                        log::info!("Personal P2P answer failed: {err:#}");
+                        None
+                    }
+                };
+                return Ok((next_host_transport(events, grant.session).await?, direct));
+            }
+            local = candidates.recv(), if gathering => match local {
+                Some(candidate) => sender.send(candidate_signal(grant, candidate)).await?,
+                None => gathering = false,
+            },
+            reply = events.recv() => match reply.context("personal session canceled")? {
+                Reply::Signal { session, ice: Ice::Candidate(candidate) }
+                    if session == grant.session => connection.add_remote_ice_candidate(&candidate).await?,
+                transport => return Ok((transport, None)),
+            },
+        }
+    }
+}
+
+async fn next_host_transport(
+    events: &mut mpsc::Receiver<Reply>,
+    current: SessionId,
+) -> ResultType<Reply> {
+    loop {
+        match events.recv().await.context("personal session canceled")? {
+            Reply::Signal { session, ice: Ice::Candidate(_) } if session == current => {}
+            reply => return Ok(reply),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn new_controller_connects_to_one_shot_host() -> ResultType<()> {
+        let grant = Grant::read(serde_json::from_value(serde_json::json!({
+            "op": "session", "session": ([1u8; 16]), "peer": "host",
+            "peer_ip": "127.0.0.1", "peer_key": ([2u8; 32]),
+            "kind": "desktop", "side": "controller",
+        }))?)?;
+        let (mut controller, mut host) = tokio::io::duplex(protocol::MAX_FRAME);
+        let connect = async {
+            let mut reader = protocol::Reader::default();
+            let pc = initiator_ice(&mut controller, &mut reader, &grant).await?
+                .context("Legacy direct connection fell back to relay")?;
+            let lease = Pc(Some(pc));
+            send(&mut controller, &Request::SelectDirect { session: grant.session }).await?;
+            Ok::<_, hbb_common::anyhow::Error>(lease)
+        };
+        let accept = async {
+            let Request::Signal { session, ice: Ice::Offer(offer) } = protocol::read(&mut host).await? else {
+                bail!("Expected a one-shot offer");
+            };
+            let mut pc = Pc::new(&offer).await?;
+            let answer = pc.get()?.get_local_endpoint().await?;
+            protocol::write(&mut host, &Reply::Signal { session, ice: Ice::Answer(answer) }).await?;
+            pc.get()?.wait_connected(DIRECT_BUDGET.as_millis() as u64).await?;
+            // The legacy host accepts only the transport selection after its answer.
+            assert!(matches!(protocol::read(&mut host).await?, Request::SelectDirect { session: id } if id == session));
+            Ok(())
+        };
+        time::timeout(Duration::from_secs(25), async { tokio::try_join!(connect, accept) }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn trickle_connects_when_candidates_precede_a_delayed_answer() -> ResultType<()> {
+        let grant = Grant {
+            session: [3; 16], peer: "host".into(), peer_ip: "127.0.0.1".parse()?,
+            peer_key: [0; 32], kind: SessionKind::Desktop, relay_bitrate_kbps: None,
+            side: RelaySide::Controller, trickle_ice: true,
+        };
+        let (mut controller, mut host) = tokio::io::duplex(protocol::MAX_FRAME);
+        let connect = async {
+            let mut reader = protocol::Reader::default();
+            let mut pc = Pc(initiator_ice(&mut controller, &mut reader, &grant).await?);
+            pc.get()?.send_raw(b"direct".to_vec()).await?;
+            Ok::<_, hbb_common::anyhow::Error>(pc)
+        };
+        let accept = async {
+            let Request::Signal { session, ice: Ice::Offer(offer) } = protocol::read(&mut host).await? else {
+                bail!("Expected offer");
+            };
+            let start = Instant::now();
+            let mut pc = Pc::new(&offer).await?;
+            let answer = pc.get()?.local_endpoint().to_owned();
+            let mut local = pc.get()?.take_local_ice_rx().context("Missing local candidates")?;
+            let candidate = local.recv().await.context("Missing host candidate")?;
+            // A signaled pair whose mapped UDP port no longer responds must not block a later pair.
+            let quiet = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            let mut stale: serde_json::Value = serde_json::from_str(&candidate)?;
+            let mut fields: Vec<_> = stale["candidate"].as_str().context("Missing candidate")?
+                .split_whitespace().map(str::to_owned).collect();
+            fields[4] = "127.0.0.1".to_owned();
+            fields[5] = quiet.local_addr()?.port().to_string();
+            stale["candidate"] = fields.join(" ").into();
+            protocol::write(&mut host, &Reply::Signal { session, ice: Ice::Candidate(stale.to_string()) }).await?;
+            let Request::Signal { ice: Ice::Candidate(remote), .. } = protocol::read(&mut host).await? else {
+                bail!("Controller did not trickle before receiving the answer");
+            };
+            time::sleep_until(start + DIRECT_BUDGET / 2).await;
+            protocol::write(&mut host, &Reply::Signal { session, ice: Ice::Answer(answer) }).await?;
+            time::sleep_until(start + DIRECT_BUDGET + Duration::from_millis(200)).await;
+            pc.get()?.add_remote_ice_candidate(&remote).await?;
+            protocol::write(&mut host, &Reply::Signal { session, ice: Ice::Candidate(candidate) }).await?;
+            pc.get()?.wait_connected(DIRECT_BUDGET.as_millis() as u64).await?;
+            let received = pc.get()?.next().await.context("Direct channel closed")??;
+            assert_eq!(&received[..], b"direct");
+            Ok(())
+        };
+        time::timeout(DIRECT_BUDGET * 3, async { tokio::try_join!(connect, accept) }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_host_advertises_lan_candidate_during_setup() -> ResultType<()> {
+        let mut offerer = Pc::new("").await?;
+        let grant = Grant {
+            session: [1; 16],
+            peer: "controller".into(),
+            peer_ip: "127.0.0.1".parse()?,
+            peer_key: [0; 32],
+            kind: SessionKind::Desktop,
+            relay_bitrate_kbps: None,
+            side: RelaySide::Host,
+            trickle_ice: true,
+        };
+        let profile = Profile {
+            host: "127.0.0.1".into(),
+            control_port: protocol::CONTROL_PORT,
+            relay_port: protocol::RELAY_PORT,
+            ca_der: Vec::new(),
+            id: "host".into(),
+            token: [0; 32],
+        };
+        let (requests, mut outbound) = mpsc::channel(8);
+        let (controller, events) = mpsc::channel(8);
+        controller
+            .send(Reply::Signal {
+                session: grant.session,
+                ice: Ice::Offer(offerer.get()?.local_endpoint().to_owned()),
+            })
+            .await?;
+        let host = host_session(profile, crate::server::new_for_test(), &grant, requests, events);
+        let advertised = async {
+            while let Some(Request::Signal { session, ice }) = outbound.recv().await {
+                assert_eq!(session, grant.session);
+                if let Ice::Candidate(candidate) = ice {
+                    let candidate: serde_json::Value = serde_json::from_str(&candidate)?;
+                    if candidate["candidate"]
+                        .as_str()
+                        .is_some_and(|addr| addr.contains(" typ host"))
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            bail!("No LAN candidate was advertised")
+        };
+        tokio::select! {
+            result = time::timeout(DIRECT_BUDGET, advertised) => result?,
+            result = host => bail!("Host negotiation ended before advertising a LAN candidate: {result:?}"),
+        }
+    }
 }
 
 async fn wake(mac: [u8; 6]) -> ResultType<()> {
@@ -605,6 +858,7 @@ enum Command {
     Status,
     Enroll { input: profile::Enrollment },
     Forget,
+    ForgetLocal,
     Request { request: Request },
 }
 
@@ -612,10 +866,22 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
     let command = serde_json::from_str::<Command>(value)?;
     match command {
         Command::Status => {
-            let current = profile::current()?;
+            let current = match profile::current() {
+                Ok(current) => current,
+                Err(error) => {
+                    hbb_common::throttled_log!(Duration::from_secs(60), warn,
+                        "Cannot read personal pairing credentials: {error:#}");
+                    return Ok(serde_json::json!({
+                        "error": error.to_string(),
+                        "unreadable_profile": true,
+                    }));
+                }
+            };
             Ok(serde_json::json!({
                 "paired": current.is_some(),
                 "host": current.as_ref().map(|profile| profile.host.as_str()),
+                "control_port": current.as_ref().map_or(protocol::CONTROL_PORT, |p| p.control_port),
+                "relay_port": current.as_ref().map_or(protocol::RELAY_PORT, |p| p.relay_port),
             }))
         }
         Command::Enroll { input } => {
@@ -623,7 +889,13 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
             Ok(serde_json::json!({ "paired": true }))
         }
         Command::Forget => {
-            profile::forget().await?;
+            if let Some(reason) = profile::forget().await? {
+                return Ok(serde_json::json!({ "paired": true, "unconfirmed": reason }));
+            }
+            Ok(serde_json::json!({ "paired": false }))
+        }
+        Command::ForgetLocal => {
+            profile::forget_local().await?;
             Ok(serde_json::json!({ "paired": false }))
         }
         Command::Request { request } => {
@@ -635,6 +907,7 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
                     | Request::ClearFixedCode
                     | Request::Edit { .. }
                     | Request::Revoke { .. }
+                    | Request::GetWake { .. }
                     | Request::SetWake { .. }
                     | Request::Wake { .. }
             ) {

@@ -1312,6 +1312,95 @@ pub fn map_keyboard_mode(_peer: &str, event: &Event, key_event: KeyEvent) -> Vec
         .unwrap_or_default()
 }
 
+#[cfg(any(all(feature = "personal", target_os = "android"), test))]
+fn windows_scan_code_from_keyboard_hid(usb_hid: u32) -> Option<u32> {
+    // The HID keyboard page reserves 0 through 3 for no key and error reports.
+    // rdev also uses zero as a placeholder for keys with no HID usage.
+    if usb_hid < 4 {
+        return None;
+    }
+    rdev::usb_hid_code_to_win_scancode(usb_hid)
+        .map(u32::from)
+        .filter(|&scan| scan & 0xff != 0 && (scan <= 0xff || scan >> 8 == 0xe0))
+}
+
+#[cfg(any(all(feature = "personal", target_os = "android"), test))]
+pub(crate) fn personal_windows_scan_key(
+    usb_hid: u16,
+    down: bool,
+    caps_lock: bool,
+) -> Option<KeyEvent> {
+    let mut event = KeyEvent {
+        down,
+        mode: KeyboardMode::Map.into(),
+        ..Default::default()
+    };
+    // Pause has no ordinary Windows scan code.
+    if rdev::usb_hid_key_from_code(usb_hid.into()) == Key::Pause {
+        event.mode = KeyboardMode::Legacy.into();
+        event.set_control_key(ControlKey::Pause);
+    } else {
+        event.set_chr(windows_scan_code_from_keyboard_hid(usb_hid.into())?);
+    }
+    // Windows synchronizes its LED before injecting each scan code, including Caps itself.
+    if caps_lock {
+        event.modifiers.push(ControlKey::CapsLock.into());
+    }
+    Some(event)
+}
+
+#[cfg(test)]
+mod personal_windows_scan_key_tests {
+    use super::*;
+
+    #[test]
+    fn android_keyboard_sends_separate_scan_code_edges() {
+        for (hid, scan) in [(0x1a, 0x11), (0xe1, 0x2a), (0x50, 0xe04b)] {
+            for down in [true, false] {
+                let event = personal_windows_scan_key(hid, down, false).unwrap();
+                assert_eq!(event.mode, KeyboardMode::Map.into());
+                assert_eq!(event.chr(), scan);
+                assert_eq!(event.down, down);
+                assert!(!event.press);
+            }
+        }
+        for hid in [0, 1, 2, 3, 0xff, 0xffff] {
+            for down in [true, false] {
+                assert!(personal_windows_scan_key(hid, down, false).is_none(), "{hid:#x}");
+            }
+        }
+        for down in [true, false] {
+            let event = personal_windows_scan_key(0x48, down, false).unwrap();
+            assert_eq!(event.mode, KeyboardMode::Legacy.into());
+            assert_eq!(event.control_key(), ControlKey::Pause);
+            assert_eq!(event.down, down);
+            assert!(!event.press);
+        }
+    }
+
+    #[test]
+    fn on_screen_caps_edges_and_letters_carry_the_current_lock_state() {
+        for (down, locked) in [(true, false), (false, true), (true, true), (false, false)] {
+            let event = personal_windows_scan_key(0x39, down, locked).unwrap();
+            assert_eq!(event.chr(), 0x3a);
+            assert_eq!(event.down, down);
+            assert_eq!(
+                event.modifiers.contains(&ControlKey::CapsLock.into()),
+                locked
+            );
+        }
+        for down in [true, false] {
+            for locked in [false, true] {
+                let event = personal_windows_scan_key(0x04, down, locked).unwrap();
+                assert_eq!(
+                    event.modifiers.contains(&ControlKey::CapsLock.into()),
+                    locked
+                );
+            }
+        }
+    }
+}
+
 fn windows_peer_special_key(peer: &str, event: &Event) -> Option<KeyEvent> {
     if peer != OS_LOWER_WINDOWS {
         return None;
@@ -1399,6 +1488,9 @@ fn _map_keyboard_mode(_peer: &str, event: &Event, mut key_event: KeyEvent) -> Op
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let keycode = match _peer {
+        #[cfg(all(target_os = "android", feature = "personal"))]
+        OS_LOWER_WINDOWS => windows_scan_code_from_keyboard_hid(event.usb_hid as _)?,
+        #[cfg(not(all(target_os = "android", feature = "personal")))]
         OS_LOWER_WINDOWS => rdev::usb_hid_code_to_win_scancode(event.usb_hid as _)?,
         OS_LOWER_LINUX => rdev::usb_hid_code_to_linux_code(event.usb_hid as _)?,
         OS_LOWER_MACOS => {

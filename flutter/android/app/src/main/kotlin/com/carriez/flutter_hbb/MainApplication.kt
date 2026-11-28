@@ -20,6 +20,10 @@ class MainApplication : Application() {
     fun rustDocumentStorage(request: String): String = documentStorage.request(request)
 
     @androidx.annotation.Keep
+    fun rustPersonalStreamRoute(local: ByteArray, remote: ByteArray): Int =
+        PersonalStreamRoute.classify(this, local, remote)
+
+    @androidx.annotation.Keep
     @Synchronized
     fun rustPersonalCredential(value: String, seal: Boolean): String {
         check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

@@ -6,6 +6,7 @@ use std::net::Ipv6Addr;
 struct Fixture {
     _dir: tempfile::TempDir,
     _tasks: tokio::task::JoinSet<Result<()>>,
+    hub: Shared,
     control: SocketAddr,
     relay: SocketAddr,
     root: Vec<u8>,
@@ -35,7 +36,7 @@ impl Fixture {
             control: true,
             host: false,
         })?;
-        let hub = Arc::new(Mutex::new(Hub::new(store, None, 8)));
+        let hub = Arc::new(AsyncMutex::new(Hub::new(store, None, 8)));
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(control_listener(
             control,
@@ -46,13 +47,14 @@ impl Fixture {
         tasks.spawn(stun_listener(stun, hub.clone()));
         tasks.spawn(relay_listener(
             relay,
-            hub,
+            hub.clone(),
             Arc::new(Budget::new(8)),
             Arc::new(Semaphore::new(10)),
         ));
         Ok(Self {
             _dir: dir,
             _tasks: tasks,
+            hub,
             control: control_addr,
             relay: relay_addr,
             root: ca.der().to_vec(),
@@ -91,6 +93,7 @@ impl Fixture {
             id: id.into(),
             token,
             listen,
+            trickle_ice: true,
         })
         .await
         .map(|(socket, _)| socket)
@@ -111,6 +114,68 @@ impl Fixture {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn only_admins_can_read_wake_settings() -> Result<()> {
+    let f = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let owner_token = f.enroll("owner", f.owner, [1; 32]).await?;
+    let mut owner = f.connect("owner", owner_token, false).await?;
+    let roles = Roles {
+        admin: false,
+        host: true,
+        control: true,
+    };
+    let mut target_token = None;
+    for (id, key) in [("target", [2; 32]), ("helper", [3; 32])] {
+        let Reply::PairCode { code, .. } =
+            network::call(&mut owner, Request::CreateCode { roles }).await?
+        else {
+            bail!("pair code response missing");
+        };
+        let token = f.enroll(id, code, key).await?;
+        if id == "target" {
+            target_token = Some(token);
+        }
+    }
+    let mut target = f.connect("target", target_token.unwrap(), false).await?;
+    let get = || Request::GetWake {
+        id: "target".into(),
+    };
+    let mac = [2, 1, 2, 3, 4, 5];
+    let set = |via: &str| Request::SetWake {
+        id: "target".into(),
+        mac: Some(mac),
+        via: Some(via.into()),
+    };
+    assert!(network::call(&mut owner, set("target")).await.is_err());
+    assert!(matches!(
+        network::call(&mut owner, set("helper")).await?,
+        Reply::Saved
+    ));
+    assert!(matches!(
+        network::call(&mut owner, get()).await?,
+        Reply::WakeConfiguration { mac: Some(saved), via: Some(via), router_available: false }
+            if saved == mac && via == "helper"
+    ));
+    assert!(network::call(&mut target, get()).await.is_err());
+    assert!(matches!(
+        network::call(
+            &mut owner,
+            Request::SetWake {
+                id: "target".into(),
+                mac: None,
+                via: None,
+            },
+        )
+        .await?,
+        Reply::Saved
+    ));
+    assert!(matches!(
+        network::call(&mut owner, get()).await?,
+        Reply::WakeConfiguration { mac: None, via: None, router_available: false }
+    ));
+    Ok(())
 }
 
 async fn exercise(ip: IpAddr) -> Result<()> {
@@ -134,7 +199,15 @@ async fn exercise(ip: IpAddr) -> Result<()> {
         bail!("pair code response missing")
     };
     let host_token = f.enroll("host", code, [2; 32]).await?;
-    let mut host = f.connect("host", host_token, true).await?;
+    let legacy_host = ip.is_ipv4();
+    let mut host = if legacy_host {
+        let legacy = serde_json::from_value(serde_json::json!({
+            "op": "authenticate", "id": "host", "token": host_token, "listen": true
+        }))?;
+        f.access(legacy).await?.0
+    } else {
+        f.connect("host", host_token, true).await?
+    };
     let Reply::Devices { devices } = network::call(&mut host, Request::Devices).await? else {
         bail!("device list missing");
     };
@@ -163,7 +236,7 @@ async fn exercise(ip: IpAddr) -> Result<()> {
     );
 
     let Reply::Session {
-        session, peer_key, ..
+        session, peer_key, trickle_ice, ..
     } = network::call(
         &mut owner,
         Request::Connect {
@@ -176,18 +249,36 @@ async fn exercise(ip: IpAddr) -> Result<()> {
         bail!("session response missing")
     };
     assert_eq!(peer_key, [2; 32]);
+    assert_eq!(trickle_ice, !legacy_host);
     let Reply::Session {
         session: invite,
         peer_key,
+        trickle_ice,
         ..
     } = protocol::read(&mut host).await?
     else {
         bail!("host invite missing");
     };
     assert_eq!((invite, peer_key), (session, [1; 32]));
+    assert_eq!(trickle_ice, !legacy_host);
+    let peer_udp = UdpSocket::bind(SocketAddr::new(ip, 0)).await?;
+    for transaction in 0..24 {
+        for endpoint in [&udp, &peer_udp] {
+            probe[19] = transaction;
+            endpoint.send_to(&probe, f.control).await?;
+            let size = time::timeout(Duration::from_secs(1), endpoint.recv(&mut response)).await??;
+            assert_eq!(size, if ip.is_ipv4() { 32 } else { 44 });
+            assert_eq!(response[8..20], probe[8..20]);
+            let mapped_port = u16::from_be_bytes([response[26], response[27]]) ^ 0x2112;
+            assert_eq!(mapped_port, endpoint.local_addr()?.port());
+        }
+    }
     udp.send_to(&probe, f.control).await?;
-    let size = time::timeout(Duration::from_secs(1), udp.recv(&mut response)).await??;
-    assert_eq!(size, if ip.is_ipv4() { 32 } else { 44 });
+    assert!(
+        time::timeout(Duration::from_millis(50), udp.recv(&mut response))
+            .await
+            .is_err()
+    );
 
     protocol::write(
         &mut owner,
@@ -228,10 +319,25 @@ async fn exercise(ip: IpAddr) -> Result<()> {
         .open_relay(session, RelaySide::Host, host_ticket)
         .await
         .is_err());
+    // A slow state write keeps the hub locked while an established relay transfers data.
+    let hub = f.hub.clone();
+    let (locked, started) = tokio::sync::oneshot::channel();
+    let (transferred, progress) = std::sync::mpsc::channel();
+    let writer = tokio::task::spawn_blocking(move || {
+        let _writing = hub.blocking_lock();
+        locked.send(()).unwrap();
+        progress.recv_timeout(Duration::from_secs(3))
+    });
+    started.await?;
+    protocol::write(&mut owner, &Request::Ping).await?;
+    tokio::task::yield_now().await;
     a.write_all(&[9, 40, 200, 0]).await?;
     let mut data = [0; 4];
     b.read_exact(&mut data).await?;
+    transferred.send(()).context("relay stalled until the hub lock was released")?;
+    writer.await??;
     assert_eq!(data, [9, 40, 200, 0]);
+    assert!(matches!(protocol::read(&mut owner).await?, Reply::Pong));
 
     let Reply::Session { session: files, .. } = network::call(
         &mut owner,
@@ -430,6 +536,106 @@ async fn fixed_code_is_reusable_and_admin_managed() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn device_can_unpair_itself_and_pair_again() -> Result<()> {
+    let f = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let owner_token = f.enroll("owner", f.owner, [1; 32]).await?;
+    let mut owner = f.connect("owner", owner_token, false).await?;
+    let invitation = || Request::CreateCode {
+        roles: Roles {
+            admin: false,
+            control: true,
+            host: true,
+        },
+    };
+    let Reply::PairCode { code, .. } = network::call(&mut owner, invitation()).await? else {
+        bail!("pair code response missing");
+    };
+    let token = f.enroll("phone", code, [2; 32]).await?;
+    let mut listener = f.connect("phone", token, true).await?;
+    let unpair = |token| Access::Unpair {
+        id: "phone".into(),
+        token,
+    };
+    let error = f
+        .access(unpair(owner_token))
+        .await
+        .err()
+        .context("unpair accepted another device's credential")?;
+    assert_eq!(error.to_string(), Rejection::Unauthorized.to_string());
+    assert!(matches!(f.access(unpair(token)).await?.1, Reply::Saved));
+    assert!(time::timeout(
+        Duration::from_secs(2),
+        protocol::read::<Reply>(&mut listener)
+    )
+    .await?
+    .is_err());
+    assert!(f.connect("phone", token, false).await.is_err());
+    let Reply::Devices { devices } = network::call(&mut owner, Request::Devices).await? else {
+        bail!("device list missing");
+    };
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, "owner");
+    let Reply::PairCode { code, .. } = network::call(&mut owner, invitation()).await? else {
+        bail!("pair code response missing");
+    };
+    let new_token = f.enroll("phone", code, [2; 32]).await?;
+    assert!(f.access(unpair(token)).await.is_err());
+    f.connect("phone", new_token, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_role_changes_acknowledge_the_save_and_close_the_revoked_listener() -> Result<()> {
+    let f = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let token = f.enroll("owner", f.owner, [1; 32]).await?;
+    let mut admin = f.connect("owner", token, false).await?;
+    let edit = |host| Request::Edit {
+        id: "owner".into(),
+        alias: "Owner".into(),
+        tags: Vec::new(),
+        note: String::new(),
+        roles: Roles {
+            admin: true,
+            control: true,
+            host,
+        },
+    };
+    assert!(matches!(
+        network::call(&mut admin, edit(true)).await?,
+        Reply::Saved
+    ));
+    let mut listener = f.connect("owner", token, true).await?;
+    let mut admin = f.connect("owner", token, false).await?;
+    assert!(matches!(
+        network::call(&mut admin, edit(false)).await?,
+        Reply::Saved
+    ));
+    assert!(time::timeout(Duration::from_secs(1), protocol::read::<Reply>(&mut listener))
+        .await?
+        .is_err());
+    assert!(f.connect("owner", token, true).await.is_err());
+    f.connect("owner", token, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_administrator_keeps_pairing() -> Result<()> {
+    let f = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let token = f.enroll("owner", f.owner, [1; 32]).await?;
+    let error = f
+        .access(Access::Unpair {
+            id: "owner".into(),
+            token,
+        })
+        .await
+        .err()
+        .context("last administrator was allowed to unpair")?;
+    assert_eq!(error.to_string(), Rejection::Conflict.to_string());
+    f.connect("owner", token, false).await?;
+    Ok(())
+}
+
 #[test]
 fn paired_device_survives_server_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -463,9 +669,10 @@ fn paired_device_survives_server_restart() -> Result<()> {
             id: "owner".into(),
             token,
             listen: true,
+            trickle_ice: false,
         },
         mpsc::channel(2).0,
-        watch::channel(true).0,
+        mpsc::channel(1).0,
         Ipv4Addr::LOCALHOST.into(),
     )?;
     assert_eq!(roles, actual_roles);

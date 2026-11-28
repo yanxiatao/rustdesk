@@ -242,6 +242,10 @@ fn vpx_dropped_capture_repeats_the_latest_frame() {
             &mut encoder_warmed_up,
             1,
             1,
+            #[cfg(all(windows, feature = "personal"))]
+            &mut 0,
+            #[cfg(feature = "personal")]
+            false,
         )
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
@@ -301,6 +305,10 @@ fn captured_frame_errors_do_not_enable_repeat() {
             &mut encoder_warmed_up,
             1,
             1,
+            #[cfg(all(windows, feature = "personal"))]
+            &mut 0,
+            #[cfg(feature = "personal")]
+            false,
         )
         .unwrap();
         assert!(result.send_conn_ids.is_empty());
@@ -540,6 +548,10 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut encoder_warmed_up,
         1,
         1,
+        #[cfg(all(windows, feature = "personal"))]
+        &mut 0,
+        #[cfg(feature = "personal")]
+        false,
     )
     .unwrap();
     attempt(&mut refresh, &mut encoder);
@@ -558,6 +570,10 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
             &mut encoder_warmed_up,
             1,
             1,
+            #[cfg(all(windows, feature = "personal"))]
+            &mut 0,
+            #[cfg(feature = "personal")]
+            false,
         )
         .unwrap();
     }
@@ -573,6 +589,10 @@ fn repeats_leave_normal_failure_tracking_and_switching_intact() {
         &mut encoder_warmed_up,
         1,
         1,
+        #[cfg(all(windows, feature = "personal"))]
+        &mut 0,
+        #[cfg(feature = "personal")]
+        false,
     );
     assert_eq!(result.unwrap_err().to_string(), "SWITCH");
     assert_eq!(state.borrow().disabled, 1);

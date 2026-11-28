@@ -52,6 +52,8 @@ jobs:
 
   clients:
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: write # Required by the reusable workflow's SBOM and signed metadata jobs.
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false

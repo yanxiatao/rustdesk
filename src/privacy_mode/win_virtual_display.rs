@@ -1,4 +1,6 @@
 use super::{PrivacyMode, PrivacyModeState, INVALID_PRIVACY_MODE_CONN_ID, NO_PHYSICAL_DISPLAYS};
+#[cfg(feature = "personal")]
+use crate::virtual_display_manager::personal_display;
 use crate::{platform::windows::reg_display_settings, virtual_display_manager};
 use hbb_common::{
     allow_err, bail, config::Config, log, tokio::sync::mpsc::UnboundedSender, ResultType,
@@ -6,9 +8,11 @@ use hbb_common::{
 use std::{
     io::Error,
     ops::{Deref, DerefMut},
-    thread,
     time::Duration,
 };
+#[cfg(not(feature = "personal"))]
+use std::thread;
+#[cfg(not(feature = "personal"))]
 use virtual_display::MonitorMode;
 use winapi::{
     shared::{
@@ -34,10 +38,10 @@ pub(super) const PRIVACY_MODE_IMPL: &str = super::PRIVACY_MODE_IMPL_WIN_VIRTUAL_
 const CONFIG_KEY_REG_RECOVERY: &str = "reg_recovery";
 const STATE_CHECK_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-fn check_active_displays(displays: impl Iterator<Item = DISPLAY_DEVICEW>) -> ResultType<()> {
-    let device_string: Vec<u16> = virtual_display_manager::get_cur_device_string()
-        .encode_utf16()
-        .collect();
+fn check_active_displays(
+    displays: impl Iterator<Item = DISPLAY_DEVICEW>,
+    is_virtual: impl Fn(&DISPLAY_DEVICEW) -> bool,
+) -> ResultType<()> {
     let mut has_virtual_display = false;
     for display in displays {
         // Inactive outputs are not part of the desktop. Mirror drivers expose
@@ -47,7 +51,7 @@ fn check_active_displays(displays: impl Iterator<Item = DISPLAY_DEVICEW>) -> Res
         {
             continue;
         }
-        if !display.DeviceString.starts_with(&device_string) {
+        if !is_virtual(&display) {
             bail!("Physical display is still active.");
         }
         has_virtual_display = true;
@@ -59,12 +63,34 @@ fn check_active_displays(displays: impl Iterator<Item = DISPLAY_DEVICEW>) -> Res
 }
 
 fn check_current_displays() -> ResultType<()> {
-    check_active_displays((0..).map_while(|index| {
+    #[cfg(feature = "personal")]
+    let name = personal_display::active_vdd_name()?
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("高刷虚拟屏未启用"))?;
+    #[cfg(feature = "personal")]
+    let is_virtual = |display: &DISPLAY_DEVICEW| matches_display_name(&display.DeviceName, &name);
+    #[cfg(not(feature = "personal"))]
+    let device_string: Vec<u16> = virtual_display_manager::get_cur_device_string()
+        .encode_utf16()
+        .collect();
+    #[cfg(not(feature = "personal"))]
+    let is_virtual = |display: &DISPLAY_DEVICEW| display.DeviceString.starts_with(&device_string);
+
+    let displays = (0..).map_while(|index| {
         let mut display: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
         display.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
         let result = unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut display, 0) };
         (result != FALSE).then_some(display)
-    }))
+    });
+    check_active_displays(displays, is_virtual)
+}
+
+#[cfg(feature = "personal")]
+fn matches_display_name(device_name: &[WCHAR], vdd_name: &str) -> bool {
+    device_name
+        .iter()
+        .copied()
+        .take_while(|unit| *unit != 0)
+        .eq(vdd_name.encode_utf16())
 }
 
 fn notify_privacy_mode_exit<'a>(
@@ -142,6 +168,9 @@ pub struct PrivacyModeImpl {
     conn_id: i32,
     displays: Vec<Display>,
     virtual_displays: Vec<Display>,
+    #[cfg(feature = "personal")]
+    vdd_reservation: Option<personal_display::VddReservation>,
+    #[cfg(not(feature = "personal"))]
     virtual_displays_added: Vec<u32>,
 }
 
@@ -167,9 +196,15 @@ impl<'a> DerefMut for TurnOnGuard<'a> {
 impl<'a> Drop for TurnOnGuard<'a> {
     fn drop(&mut self) {
         if !self.succeeded {
-            self.privacy_mode
-                .turn_off_privacy(INVALID_PRIVACY_MODE_CONN_ID, None)
-                .ok();
+            let result = self
+                .privacy_mode
+                .turn_off_privacy(INVALID_PRIVACY_MODE_CONN_ID, None);
+            #[cfg(feature = "personal")]
+            if let Err(error) = result {
+                log::error!("Failed to restore privacy display settings: {error:#}");
+            }
+            #[cfg(not(feature = "personal"))]
+            result.ok();
         }
     }
 }
@@ -181,12 +216,15 @@ impl PrivacyModeImpl {
             conn_id: INVALID_PRIVACY_MODE_CONN_ID,
             displays: Vec::new(),
             virtual_displays: Vec::new(),
+            #[cfg(feature = "personal")]
+            vdd_reservation: None,
+            #[cfg(not(feature = "personal"))]
             virtual_displays_added: Vec::new(),
         }
     }
 
     // mainly from https://github.com/rustdesk-org/rustdesk/blob/44c3a52ca8502cf53b58b59db130611778d34dbe/libs/scrap/src/dxgi/mod.rs#L365
-    fn set_displays(&mut self) {
+    fn set_displays(&mut self, #[cfg(feature = "personal")] vdd_name: &str) -> ResultType<()> {
         self.displays.clear();
         self.virtual_displays.clear();
 
@@ -226,6 +264,9 @@ impl PrivacyModeImpl {
                             0,
                         )
                     {
+                        #[cfg(feature = "personal")]
+                        bail!("读取隐私模式启用前的显示设置失败（{}）", Error::last_os_error());
+                        #[cfg(not(feature = "personal"))]
                         continue;
                     }
                 }
@@ -238,8 +279,14 @@ impl PrivacyModeImpl {
                 primary,
             };
 
-            let ds = virtual_display_manager::get_cur_device_string();
+            #[cfg(feature = "personal")]
+            if matches_display_name(&dd.DeviceName, vdd_name) {
+                self.virtual_displays.push(display);
+                continue;
+            }
+            #[cfg(not(feature = "personal"))]
             if let Ok(s) = String::from_utf16(&dd.DeviceString) {
+                let ds = virtual_display_manager::get_cur_device_string();
                 if s.len() >= ds.len() && &s[..ds.len()] == ds {
                     self.virtual_displays.push(display);
                     continue;
@@ -247,8 +294,10 @@ impl PrivacyModeImpl {
             }
             self.displays.push(display);
         }
+        Ok(())
     }
 
+    #[cfg(not(feature = "personal"))]
     fn restore_plug_out_monitor(&mut self) {
         let _ = virtual_display_manager::plug_out_monitor_indices(
             &self.virtual_displays_added,
@@ -422,6 +471,7 @@ impl PrivacyModeImpl {
     }
 
     #[inline]
+    #[cfg(not(feature = "personal"))]
     fn default_display_modes() -> Vec<MonitorMode> {
         vec![MonitorMode {
             width: 1920,
@@ -434,6 +484,7 @@ impl PrivacyModeImpl {
     // It's ok to wait, because:
     // 1. A new thread is created to handle the async privacy mode.
     // 2. The user is usually not in a hurry to turn on the privacy mode.
+    #[cfg(not(feature = "personal"))]
     pub fn ensure_virtual_display(&mut self, is_async_mode: bool) -> ResultType<()> {
         if self.virtual_displays.is_empty() {
             let displays =
@@ -441,7 +492,7 @@ impl PrivacyModeImpl {
             if is_async_mode {
                 thread::sleep(Duration::from_secs(1));
             }
-            self.set_displays();
+            self.set_displays()?;
             // No physical displays, no need to use the privacy mode.
             if self.displays.is_empty() {
                 virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
@@ -454,7 +505,7 @@ impl PrivacyModeImpl {
                     && now.elapsed() < Duration::from_millis(5000)
                 {
                     thread::sleep(Duration::from_millis(500));
-                    self.set_displays();
+                    self.set_displays()?;
                 }
             }
 
@@ -500,29 +551,59 @@ impl PrivacyModeImpl {
         Ok(())
     }
 
-    fn restore(&mut self) {
-        Self::restore_displays(&self.displays);
-        Self::restore_displays(&self.virtual_displays);
-        allow_err!(Self::commit_change_display(0));
+    fn restore(&mut self) -> ResultType<()> {
+        #[cfg(feature = "personal")]
+        if self.vdd_reservation.is_none() {
+            return Ok(());
+        }
+
+        let physical = Self::restore_displays(&self.displays);
+        #[cfg(feature = "personal")]
+        let virtual_display = match personal_display::active_vdd_name() {
+            Ok(Some(name))
+                if self
+                    .virtual_displays
+                    .first()
+                    .is_some_and(|display| matches_display_name(&display.name, &name)) =>
+            {
+                Self::restore_displays(&self.virtual_displays)
+            }
+            Ok(_) => Err(hbb_common::anyhow::anyhow!("高刷虚拟屏的 Windows 路径已变化，无法恢复其原显示模式")),
+            Err(error) => Err(error),
+        };
+        #[cfg(not(feature = "personal"))]
+        let _ = Self::restore_displays(&self.virtual_displays);
+        let commit = Self::commit_change_display(0);
         self.displays.clear();
         self.virtual_displays.clear();
-        let is_virtual_display_added = self.virtual_displays_added.len() > 0;
-        if is_virtual_display_added {
-            self.restore_plug_out_monitor();
-        } else {
-            // https://github.com/rustdesk/rustdesk/pull/12114#issuecomment-2983054370
-            // No virtual displays added, we need to change the display combination to force the display settings to be reloaded.
-            // This function changes the user behavior of the virtual displays.
-            // But it makes the privacy mode more stable.
-            // No need to restore the virtual displays. It's easy to notice that the virtual displays are plugged out.
-            let _ = virtual_display_manager::plug_out_monitor(-1, true, false);
 
-            // We can't replug the virtual dislays here.
-            // TODO: plug out + plug in the virtual displays (`IDD_IMPL_AMYUNI`) in a short time makes the server side crash.
+        #[cfg(not(feature = "personal"))]
+        {
+            let _ = physical;
+            allow_err!(commit);
+            let is_virtual_display_added = self.virtual_displays_added.len() > 0;
+            if is_virtual_display_added {
+                self.restore_plug_out_monitor();
+            } else {
+                // https://github.com/rustdesk/rustdesk/pull/12114#issuecomment-2983054370
+                // No virtual displays added, we need to change the display combination to force the display settings to be reloaded.
+                // This function changes the user behavior of the virtual displays.
+                // But it makes the privacy mode more stable.
+                // No need to restore the virtual displays. It's easy to notice that the virtual displays are plugged out.
+                let _ = virtual_display_manager::plug_out_monitor(-1, true, false);
+
+                // We can't replug the virtual dislays here.
+                // TODO: plug out + plug in the virtual displays (`IDD_IMPL_AMYUNI`) in a short time makes the server side crash.
+            }
+            return Ok(());
         }
+        #[cfg(feature = "personal")]
+        physical.and(virtual_display).and(commit)
     }
 
-    fn restore_displays(displays: &[Display]) {
+    fn restore_displays(displays: &[Display]) -> ResultType<()> {
+        #[cfg(feature = "personal")]
+        let mut failure = None;
         for display in displays {
             unsafe {
                 let mut dm = display.dm.clone();
@@ -531,19 +612,37 @@ impl PrivacyModeImpl {
                 } else {
                     CDS_NORESET | CDS_UPDATEREGISTRY
                 };
-                ChangeDisplaySettingsExW(
+                let result = ChangeDisplaySettingsExW(
                     display.name.as_ptr(),
                     &mut dm,
                     std::ptr::null_mut(),
                     flags,
                     std::ptr::null_mut(),
                 );
+                #[cfg(feature = "personal")]
+                if result != DISP_CHANGE_SUCCESSFUL {
+                    let name = String::from_utf16_lossy(&display.name);
+                    log::error!(
+                        "Failed to restore display '{}': {}",
+                        name.trim_end_matches('\0'),
+                        Self::change_display_settings_ex_err_msg(result)
+                    );
+                    failure = Some(result);
+                }
+                #[cfg(not(feature = "personal"))]
+                let _ = result;
             }
         }
+        #[cfg(feature = "personal")]
+        if let Some(result) = failure {
+            bail!("Windows 拒绝恢复隐私模式启用前的显示设置（{result}）");
+        }
+        Ok(())
     }
 }
 
 impl PrivacyMode for PrivacyModeImpl {
+    #[cfg(not(feature = "personal"))]
     fn add_prepared_virtual_display(&mut self, index: u32) -> ResultType<()> {
         // Preparation created this monitor before ensure_virtual_display could record it.
         self.virtual_displays_added.push(index);
@@ -551,6 +650,9 @@ impl PrivacyMode for PrivacyModeImpl {
     }
 
     fn is_async_privacy_mode(&self) -> bool {
+        #[cfg(feature = "personal")]
+        return true;
+        #[cfg(not(feature = "personal"))]
         virtual_display_manager::is_amyuni_idd()
     }
 
@@ -562,6 +664,20 @@ impl PrivacyMode for PrivacyModeImpl {
         allow_err!(self.turn_off_privacy(self.conn_id, None));
     }
 
+    #[cfg(feature = "personal")]
+    fn check_on_conn_id(&self, conn_id: i32) -> ResultType<bool> {
+        if self.conn_id == INVALID_PRIVACY_MODE_CONN_ID {
+            return Ok(false);
+        }
+        if self.conn_id != conn_id {
+            bail!(super::OCCUPIED);
+        }
+        if self.vdd_reservation.is_none() {
+            bail!("隐私模式仍在释放输入钩子，请先重试关闭");
+        }
+        Ok(true)
+    }
+
     fn turn_on_privacy(&mut self, conn_id: i32) -> ResultType<bool> {
         if !virtual_display_manager::is_virtual_display_supported() {
             bail!("idd_not_support_under_win10_2004_tip");
@@ -571,18 +687,34 @@ impl PrivacyMode for PrivacyModeImpl {
             log::debug!("Privacy mode of conn {} is already on", conn_id);
             return Ok(true);
         }
-        self.set_displays();
+        #[cfg(feature = "personal")]
+        let (reservation, vdd_name) = personal_display::reserve_for_privacy()?;
+        self.set_displays(
+            #[cfg(feature = "personal")]
+            &vdd_name,
+        )?;
         if self.displays.is_empty() {
             log::debug!("{}", NO_PHYSICAL_DISPLAYS);
             bail!(NO_PHYSICAL_DISPLAYS);
         }
 
+        #[cfg(feature = "personal")]
+        {
+            if self.virtual_displays.len() != 1
+                || personal_display::active_vdd_name()?.as_deref() != Some(vdd_name.as_str())
+            {
+                bail!("无法确认高刷虚拟屏可独立用于隐私模式");
+            }
+            self.vdd_reservation = Some(reservation);
+        }
+        #[cfg(not(feature = "personal"))]
         let is_async_mode = self.is_async_privacy_mode();
         let mut guard = TurnOnGuard {
             privacy_mode: self,
             succeeded: false,
         };
 
+        #[cfg(not(feature = "personal"))]
         guard.ensure_virtual_display(is_async_mode)?;
         if guard.virtual_displays.is_empty() {
             log::debug!("No virtual displays");
@@ -590,12 +722,13 @@ impl PrivacyMode for PrivacyModeImpl {
         }
 
         let reg_connectivity_1 = reg_display_settings::read_reg_connectivity()?;
-        let primary_display_name = guard.set_primary_display()?;
+        let _primary_display_name = guard.set_primary_display()?;
         guard.disable_physical_displays()?;
         Self::commit_change_display(CDS_RESET)?;
         // Explicitly set the resolution(virtual display) to 1920x1080.
+        #[cfg(not(feature = "personal"))]
         allow_err!(crate::platform::change_resolution(
-            &primary_display_name,
+            &_primary_display_name,
             1920,
             1080
         ));
@@ -629,12 +762,24 @@ impl PrivacyMode for PrivacyModeImpl {
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
+        #[cfg(feature = "personal")]
+        let unhook = if self.conn_id == INVALID_PRIVACY_MODE_CONN_ID {
+            Ok(())
+        } else {
+            super::win_input::unhook()
+        };
+        #[cfg(not(feature = "personal"))]
         super::win_input::unhook()?;
         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
-        self.restore();
+        let restored = self.restore();
         // We need to force restore the registry connectivity.
         // This is because the registry connection may be changed by `self.restore()`, but will not be fully restored.
         restore_reg_connectivity(false, true);
+        #[cfg(feature = "personal")]
+        {
+            drop(self.vdd_reservation.take());
+            unhook?;
+        }
 
         if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID {
             if let Some(state) = state {
@@ -648,7 +793,7 @@ impl PrivacyMode for PrivacyModeImpl {
             self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
         }
 
-        Ok(())
+        restored
     }
 
     #[inline]
@@ -680,9 +825,12 @@ pub fn restore_reg_connectivity(plug_out_monitors: bool, force: bool) {
     if config_recovery_value.is_empty() {
         return;
     }
+    #[cfg(not(feature = "personal"))]
     if plug_out_monitors {
         let _ = virtual_display_manager::plug_out_monitor(-1, true, false);
     }
+    #[cfg(feature = "personal")]
+    let _ = plug_out_monitors;
     if let Ok(reg_recovery) =
         serde_json::from_str::<reg_display_settings::RegRecovery>(&config_recovery_value)
     {
@@ -698,9 +846,21 @@ mod tests {
     use super::*;
     use hbb_common::tokio::sync::mpsc::{error::TryRecvError, unbounded_channel};
 
+    #[cfg(feature = "personal")]
     #[test]
+    fn privacy_activation_reports_pending_unhook_after_display_release() {
+        let mut mode = PrivacyModeImpl::new(PRIVACY_MODE_IMPL);
+        mode.conn_id = 1;
+        let activation = mode.check_on_conn_id(1);
+        mode.conn_id = INVALID_PRIVACY_MODE_CONN_ID;
+        assert_eq!(activation.unwrap_err().to_string(), "隐私模式仍在释放输入钩子，请先重试关闭");
+    }
+
+    #[test]
+    #[cfg(not(feature = "personal"))]
     fn privacy_mode_checks_active_displays() {
         let virtual_name = virtual_display_manager::get_cur_device_string();
+        let device_string: Vec<u16> = virtual_name.encode_utf16().collect();
         let active = DISPLAY_DEVICE_ACTIVE;
         let mirror = active | DISPLAY_DEVICE_MIRRORING_DRIVER;
         for (devices, expected) in [
@@ -726,8 +886,49 @@ mod tests {
                 }
                 display
             });
-            assert_eq!(check_active_displays(displays).is_ok(), expected);
+            assert_eq!(
+                check_active_displays(displays, |display| {
+                    display.DeviceString.starts_with(&device_string)
+                })
+                .is_ok(),
+                expected
+            );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "personal")]
+    fn privacy_mode_accepts_only_the_verified_vdd_windows_path() {
+        let vdd_name = r"\\.\DISPLAY1";
+        let other_name = r"\\.\DISPLAY10";
+        let is_vdd = |display: &DISPLAY_DEVICEW| matches_display_name(&display.DeviceName, vdd_name);
+        let display = |name: &str, flags| {
+            let mut display: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+            display.StateFlags = flags;
+            for (unit, value) in display.DeviceName.iter_mut().zip(name.encode_utf16()) {
+                *unit = value;
+            }
+            for (unit, value) in display
+                .DeviceString
+                .iter_mut()
+                .zip("Virtual Display Driver".encode_utf16())
+            {
+                *unit = value;
+            }
+            display
+        };
+        let active = DISPLAY_DEVICE_ACTIVE;
+        assert!(check_active_displays(
+            [display(vdd_name, active), display(other_name, 0)].into_iter(),
+            is_vdd
+        )
+        .is_ok());
+        assert!(check_active_displays(
+            [display(vdd_name, active), display(other_name, active)].into_iter(),
+            is_vdd
+        )
+        .is_err());
+        assert!(check_active_displays([display(other_name, active)].into_iter(), is_vdd).is_err());
     }
 
     #[test]

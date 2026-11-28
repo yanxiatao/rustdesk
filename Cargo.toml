@@ -28,6 +28,8 @@ use_dasp = ["dasp"]
 flutter = ["flutter_rust_bridge"]
 personal = [
     "dep:rustdesk-personal-protocol",
+    "dep:vigem-client",
+    "scrap/personal",
     "windows/Win32_Media_Audio_Endpoints",
     "windows/Win32_System_Com_StructuredStorage",
     "windows/Win32_System_Variant",
@@ -118,6 +120,7 @@ system_shutdown = "4.0"
 qrcode-generator = "4.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+vigem-client = { version = "=0.1.4", optional = true, features = ["unstable_xtarget_notification"] }
 winapi = { version = "0.3", features = [
     "winuser",
     "wincrypt",

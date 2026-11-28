@@ -1,5 +1,5 @@
 use super::{protocol, Access, Profile, Reply};
-use hbb_common::{anyhow::Context, config::Config, ResultType};
+use hbb_common::{anyhow::Context, config::Config, log, ResultType};
 
 const OPTION: &str = "personal-server-profile";
 
@@ -85,7 +85,45 @@ pub async fn enroll(input: Enrollment) -> ResultType<()> {
     .await
 }
 
-pub async fn forget() -> ResultType<()> {
+/// A transport failure leaves the profile intact for a retry or a confirmed local removal.
+pub async fn forget() -> ResultType<Option<String>> {
+    let Some(profile) = current()? else {
+        return Ok(None);
+    };
+    match protocol::network::open_control(
+        &profile.host,
+        profile.control_port,
+        profile.ca_der,
+        Access::Unpair {
+            id: profile.id,
+            token: profile.token,
+        },
+    )
+    .await
+    {
+        Ok((_, Reply::Saved)) => {}
+        Ok(_) => hbb_common::bail!("Unexpected unpair response"),
+        Err(error) => match error
+            .get_ref()
+            .and_then(|reason| reason.downcast_ref::<protocol::Rejection>())
+        {
+            // An earlier attempt or another administrator may have revoked this credential.
+            Some(protocol::Rejection::Unauthorized) => {}
+            Some(protocol::Rejection::Conflict) => {
+                hbb_common::bail!("请先配对另一台管理员设备，再取消本机配对");
+            }
+            Some(_) => return Err(error).context("服务端拒绝取消本机配对"),
+            None => {
+                log::warn!("Cannot confirm removal from personal server: {error}");
+                return Ok(Some(error.to_string()));
+            }
+        },
+    }
+    forget_local().await?;
+    Ok(None)
+}
+
+pub(super) async fn forget_local() -> ResultType<()> {
     save(String::new()).await
 }
 

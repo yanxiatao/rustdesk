@@ -37,7 +37,7 @@ macro_rules! make_lib_wrapper {
 
         impl LibWrapper {
             fn new() -> Self {
-                let lib = match Library::open(get_lib_name()) {
+                let lib = match get_lib_path().and_then(Library::open) {
                     Ok(lib) => Some(lib),
                     Err(e) => {
                         log::warn!("Failed to load library {}, {}", LIB_NAME_VIRTUAL_DISPLAY, e);
@@ -93,18 +93,19 @@ lazy_static::lazy_static! {
 }
 
 #[cfg(target_os = "windows")]
-fn get_lib_name() -> String {
-    format!("{}.dll", LIB_NAME_VIRTUAL_DISPLAY)
+fn get_lib_path() -> Result<std::path::PathBuf, hbb_common::dlopen::Error> {
+    let exe = std::env::current_exe().map_err(hbb_common::dlopen::Error::OpeningLibraryError)?;
+    Ok(exe.with_file_name(format!("{}.dll", LIB_NAME_VIRTUAL_DISPLAY)))
 }
 
 #[cfg(target_os = "linux")]
-fn get_lib_name() -> String {
-    format!("lib{}.so", LIB_NAME_VIRTUAL_DISPLAY)
+fn get_lib_path() -> Result<String, hbb_common::dlopen::Error> {
+    Ok(format!("lib{}.so", LIB_NAME_VIRTUAL_DISPLAY))
 }
 
 #[cfg(target_os = "macos")]
-fn get_lib_name() -> String {
-    format!("lib{}.dylib", LIB_NAME_VIRTUAL_DISPLAY)
+fn get_lib_path() -> Result<String, hbb_common::dlopen::Error> {
+    Ok(format!("lib{}.dylib", LIB_NAME_VIRTUAL_DISPLAY))
 }
 
 #[cfg(windows)]

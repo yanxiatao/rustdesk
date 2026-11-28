@@ -1510,6 +1510,28 @@ pub mod client {
         ipc_send(Data::DataPortableService(DataPortableService::Key(v)))
     }
 
+    #[cfg(feature = "personal")]
+    pub(crate) fn check_personal_display_capacity(
+        width: u32,
+        height: u32,
+        is_target: impl Fn(&str) -> bool,
+    ) -> ResultType<()> {
+        if !running() || !scrap::Display::all()?.iter().any(|display| {
+            display.is_primary() && is_target(&display.name())
+        }) {
+            return Ok(());
+        }
+        let frame_bytes = utils::align(width as usize, 64)
+            .checked_mul(utils::align(height as usize, 64))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("虚拟屏采集尺寸超出范围"))?;
+        let shmem = SHMEM.lock().unwrap();
+        if !shmem.as_ref().is_some_and(|memory| is_valid_capture_frame_length(memory.len(), frame_bytes)) {
+            bail!("当前临时提权服务的主屏采集缓冲区容纳不了 {width}×{height}");
+        }
+        Ok(())
+    }
+
     pub fn create_capturer(
         current_display: usize,
         display: scrap::Display,

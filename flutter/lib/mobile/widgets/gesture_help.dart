@@ -65,16 +65,9 @@ class _GestureHelpState extends State<GestureHelp> {
     _selectedIndex = _touchMode ? 1 : 0;
   }
 
-  /// Helper to exit relative mouse mode when certain conditions are met.
-  /// This reduces code duplication across multiple UI callbacks.
-  void _exitRelativeMouseModeIf(bool condition) {
-    if (condition) {
-      widget.inputModel?.setRelativeMouseMode(false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
+    final inputModel = widget.inputModel;
     final size = MediaQuery.of(context).size;
     final space = 12.0;
     var width = size.width - 2 * space;
@@ -114,13 +107,40 @@ class _GestureHelpState extends State<GestureHelp> {
                             if (_selectedIndex != index) {
                               _selectedIndex = index ?? 0;
                               _touchMode = index == 0 ? false : true;
+                              if (_touchMode &&
+                                  inputModel?.relativeMouseMode.value == true) {
+                                inputModel!.setRelativeMouseMode(false);
+                              }
                               widget.onTouchModeChange(_touchMode);
-                              // Exit relative mouse mode when switching to touch mode
-                              _exitRelativeMouseModeIf(_touchMode);
                             }
                           });
                         },
                       ),
+                      if (!_touchMode &&
+                          !isWeb &&
+                          inputModel != null &&
+                          inputModel.isRelativeMouseModeSupported)
+                        Obx(() => Transform.translate(
+                              offset: const Offset(-10.0, 0.0),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Checkbox(
+                                    value: inputModel.relativeMouseMode.value,
+                                    onChanged: (value) {
+                                      if (value != null) {
+                                        inputModel.setRelativeMouseMode(value);
+                                      }
+                                    },
+                                  ),
+                                  InkWell(
+                                    onTap: () => inputModel.setRelativeMouseMode(
+                                        !inputModel.relativeMouseMode.value),
+                                    child: Text(translate('Relative mouse mode')),
+                                  ),
+                                ],
+                              ),
+                            )),
                       Transform.translate(
                         offset: const Offset(-10.0, 0.0),
                         child: Row(
@@ -131,19 +151,13 @@ class _GestureHelpState extends State<GestureHelp> {
                               onChanged: (value) async {
                                 if (value == null) return;
                                 await _virtualMouseMode.toggleVirtualMouse();
-                                // Exit relative mouse mode when virtual mouse is hidden
-                                _exitRelativeMouseModeIf(
-                                    !_virtualMouseMode.showVirtualMouse);
-                                setState(() {});
+                                if (mounted) setState(() {});
                               },
                             ),
                             InkWell(
                               onTap: () async {
                                 await _virtualMouseMode.toggleVirtualMouse();
-                                // Exit relative mouse mode when virtual mouse is hidden
-                                _exitRelativeMouseModeIf(
-                                    !_virtualMouseMode.showVirtualMouse);
-                                setState(() {});
+                                if (mounted) setState(() {});
                               },
                               child: Text(translate('Show virtual mouse')),
                             ),
@@ -200,78 +214,48 @@ class _GestureHelpState extends State<GestureHelp> {
                             ),
                           ),
                         ),
-                      if (!_touchMode && _virtualMouseMode.showVirtualMouse)
-                        Transform.translate(
-                          offset: const Offset(-10.0, -12.0),
-                          child: Padding(
-                              // Indent "Show virtual joystick"
-                              padding: const EdgeInsets.only(left: 24.0),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Checkbox(
-                                    value:
-                                        _virtualMouseMode.showVirtualJoystick,
-                                    onChanged: (value) async {
-                                      if (value == null) return;
-                                      await _virtualMouseMode
-                                          .toggleVirtualJoystick();
-                                      // Exit relative mouse mode when joystick is hidden
-                                      _exitRelativeMouseModeIf(
-                                          !_virtualMouseMode
-                                              .showVirtualJoystick);
-                                      setState(() {});
-                                    },
-                                  ),
-                                  InkWell(
-                                    onTap: () async {
-                                      await _virtualMouseMode
-                                          .toggleVirtualJoystick();
-                                      // Exit relative mouse mode when joystick is hidden
-                                      _exitRelativeMouseModeIf(
-                                          !_virtualMouseMode
-                                              .showVirtualJoystick);
-                                      setState(() {});
-                                    },
-                                    child: Text(
-                                        translate("Show virtual joystick")),
-                                  ),
-                                ],
-                              )),
+                      if (!_touchMode)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 14),
+                          child: SizedBox(
+                            width: 286,
+                            child: Column(
+                              children: [
+                                CheckboxListTile(
+                                  title:
+                                      Text(translate('Show virtual joystick')),
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  contentPadding: EdgeInsets.zero,
+                                  dense: true,
+                                  value: _virtualMouseMode.showVirtualJoystick,
+                                  enabled: _virtualMouseMode.showVirtualMouse,
+                                  onChanged: (_) async {
+                                    await _virtualMouseMode
+                                        .toggleVirtualJoystick();
+                                    if (mounted) setState(() {});
+                                  },
+                                ),
+                                CheckboxListTile(
+                                  title: Text(translate('Mouse Wheel')),
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  contentPadding: EdgeInsets.zero,
+                                  dense: true,
+                                  value:
+                                      _virtualMouseMode.showVirtualMouseWheel,
+                                  enabled: _virtualMouseMode.showVirtualMouse,
+                                  onChanged: (value) async {
+                                    if (value == null) return;
+                                    await _virtualMouseMode
+                                        .setVirtualMouseWheelVisible(value);
+                                    if (mounted) setState(() {});
+                                  },
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
-                      // Relative mouse mode option - only visible when joystick is shown
-                      if (!_touchMode &&
-                          _virtualMouseMode.showVirtualMouse &&
-                          _virtualMouseMode.showVirtualJoystick &&
-                          widget.inputModel != null)
-                        Obx(() => Transform.translate(
-                              offset: const Offset(-10.0, -24.0),
-                              child: Padding(
-                                  // Indent further for 'Relative mouse mode'
-                                  padding: const EdgeInsets.only(left: 48.0),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Checkbox(
-                                        value: widget.inputModel!
-                                            .relativeMouseMode.value,
-                                        onChanged: (value) {
-                                          if (value == null) return;
-                                          widget.inputModel!
-                                              .setRelativeMouseMode(value);
-                                        },
-                                      ),
-                                      InkWell(
-                                        onTap: () {
-                                          widget.inputModel!
-                                              .toggleRelativeMouseMode();
-                                        },
-                                        child: Text(
-                                            translate('Relative mouse mode')),
-                                      ),
-                                    ],
-                                  )),
-                            )),
                     ],
                   ),
                 ),

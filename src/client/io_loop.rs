@@ -25,6 +25,9 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+#[cfg(feature = "personal")]
+#[path = "personal_video_message.rs"]
+mod personal_video_message;
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -79,6 +82,10 @@ pub struct Remote<T: InvokeUiSession> {
     // Stop sending local audio to remote client.
     stop_voice_call_sender: Option<std::sync::mpsc::Sender<()>>,
     voice_call_request_timestamp: Option<NonZeroI64>,
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    personal_microphone: Option<crate::personal::microphone::Capture>,
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    personal_stream: Option<super::personal_stream::MobileStream>,
     read_jobs: Vec<fs::TransferJob>,
     write_jobs: Vec<fs::TransferJob>,
     remove_jobs: HashMap<i32, RemoveJob>,
@@ -94,6 +101,10 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
     data_count: Arc<AtomicUsize>,
+    #[cfg(feature = "personal")]
+    video_message_bytes: usize,
+    #[cfg(feature = "personal")]
+    video_frames_received: HashMap<usize, usize>,
     video_format: CodecFormat,
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
@@ -146,9 +157,17 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
             data_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "personal")]
+            video_message_bytes: 0,
+            #[cfg(feature = "personal")]
+            video_frames_received: HashMap::new(),
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
             voice_call_request_timestamp: None,
+            #[cfg(all(target_os = "android", feature = "personal"))]
+            personal_microphone: None,
+            #[cfg(all(target_os = "android", feature = "personal"))]
+            personal_stream: None,
             elevation_requested: false,
             peer_info: Default::default(),
             video_threads: Default::default(),
@@ -205,6 +224,13 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, transport, stream_type), (feedback, rendezvous_server))) => {
+                #[cfg(all(target_os = "android", feature = "personal"))]
+                {
+                    self.personal_stream = (transport._personal.is_some() && self.handler.is_default())
+                        .then(super::personal_stream::MobileStream::default);
+                    let mut config = self.handler.lc.write().unwrap();
+                    config.personal_stream_settings = self.personal_stream.as_mut().map(|s| s.settings(&config, &peer));
+                }
                 let kcp = &transport.kcp;
                 self.handler
                     .connection_round_state
@@ -250,6 +276,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 self.handler.update_direct(Some(direct));
+                #[cfg(feature = "personal")]
+                let share_video_buffer = direct
+                    && conn_type == ConnType::DEFAULT_CONN
+                    && matches!(peer, Stream::WebRTC(_));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
@@ -300,14 +330,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
-                                    Ok(ref bytes) => {
+                                    Ok(bytes) => {
                                         last_recv_time = Instant::now();
                                         if !received {
                                             received = true;
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        if !self.handle_msg_from_peer(
+                                            bytes,
+                                            &mut peer,
+                                            #[cfg(feature = "personal")]
+                                            share_video_buffer,
+                                        ).await {
                                             break
                                         }
                                     }
@@ -329,6 +364,30 @@ impl<T: InvokeUiSession> Remote<T> {
                                     break;
                                 }
                             }
+                        }
+                        audio = {
+                            #[cfg(all(target_os = "android", feature = "personal"))]
+                            let audio = crate::personal::microphone::Capture::next(&mut self.personal_microphone);
+                            #[cfg(not(all(target_os = "android", feature = "personal")))]
+                            let audio = std::future::pending::<hbb_common::ResultType<Message>>();
+                            audio
+                        }, if cfg!(all(target_os = "android", feature = "personal")) => {
+                            #[cfg(all(target_os = "android", feature = "personal"))]
+                            match audio {
+                                Ok(message) => {
+                                    if let Err(error) = peer.send(&message).await {
+                                        log::warn!("Failed to send virtual microphone frame: {error:#}");
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(capture) = self.personal_microphone.take() {
+                                        self.personal_microphone_status(capture.run, &error.to_string());
+                                    }
+                                }
+                            }
+                            #[cfg(not(all(target_os = "android", feature = "personal")))]
+                            let _ = audio;
                         }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -392,18 +451,37 @@ impl<T: InvokeUiSession> Remote<T> {
                                 continue;
                             }
                             fps_instant = Instant::now();
+                            #[cfg(all(target_os = "android", feature = "personal", feature = "flutter", feature = "hwcodec"))]
+                            if self.handler.is_default() {
+                                super::android_surface::publish_render_stats(&self.handler.get_id());
+                            }
                             let mut speed = self.data_count.swap(0, Ordering::Relaxed);
                             speed = speed * 1000 / elapsed as usize;
                             let speed = format!("{:.2}kB/s", speed as f32 / 1024 as f32);
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                                let frames = std::mem::take(&mut *v.frame_count.write().unwrap());
+                                (*k, frames as i32 * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
-                            });
+                            #[cfg(feature = "personal")]
+                            let video_bitrate_kbps =
+                                (std::mem::take(&mut self.video_message_bytes) as u128 * 8 / elapsed) as u64;
+                            #[cfg(feature = "personal")]
+                            let received_fps: HashMap<usize, i32> = self.video_frames_received.iter_mut()
+                                .map(|(&display, frames)| (display, (std::mem::take(frames) as u128 * 1000 / elapsed) as i32))
+                                .collect();
+                            #[cfg(feature = "personal")]
+                            let requested_fps = *self.handler.lc.read().unwrap().custom_fps.lock().unwrap();
                             self.fps_control(direct, fps.clone(), &mut peer).await;
+                            #[cfg(all(target_os = "android", feature = "personal"))]
+                            let personal_stream_policy = if let Some(stream) = self.personal_stream.as_mut() {
+                                let fps = received_fps.values().copied().max().unwrap_or_default().max(0) as u32;
+                                stream.observe_traffic(fps, video_bitrate_kbps.min(u64::from(u32::MAX)) as u32);
+                                stream.apply(&self.handler.lc, &mut peer, self.is_connected).await
+                            } else {
+                                None
+                            };
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -418,6 +496,14 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                #[cfg(feature = "personal")]
+                                video_bitrate_kbps: Some(video_bitrate_kbps),
+                                #[cfg(all(target_os = "android", feature = "personal"))]
+                                personal_stream_policy,
+                                #[cfg(feature = "personal")]
+                                received_fps: Some(received_fps),
+                                #[cfg(feature = "personal")]
+                                requested_fps,
                                 fps,
                                 chroma,
                                 codec_format,
@@ -428,6 +514,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
+                #[cfg(all(target_os = "android", feature = "personal"))]
+                if let Some(capture) = self.personal_microphone.take() {
+                    self.personal_microphone_status(capture.run, "远控连接已关闭");
+                }
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
                 }
@@ -582,6 +672,48 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Some(stopper) = voice_call_sender {
             let _ = stopper.send(());
         }
+    }
+
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    fn prepare_personal_microphone(&mut self, message: &Message) -> bool {
+        use crate::personal::{microphone::Capture, session::{self, Command}};
+        let Some(message::Union::PersonalSession(command)) = &message.union else {
+            return true;
+        };
+        let Ok(Command::Microphone { run, enabled }) = session::parse(&command.json) else {
+            return true;
+        };
+        if !enabled {
+            if self.personal_microphone.as_ref().is_some_and(|capture| capture.run == run) {
+                self.personal_microphone.take();
+            }
+            return true;
+        }
+        if !self.is_connected {
+            self.personal_microphone_status(run, "远控尚未连接");
+            return false;
+        }
+        if self.stop_voice_call_sender.is_some() {
+            self.personal_microphone_status(run, "请先结束 RustDesk 语音通话");
+            return false;
+        }
+        match Capture::start(run) {
+            Ok(capture) => {
+                self.personal_microphone = Some(capture);
+                true
+            }
+            Err(error) => {
+                self.personal_microphone_status(run, &error.to_string());
+                false
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    fn personal_microphone_status(&self, run: u64, error: &str) {
+        use crate::personal::{microphone, session};
+        log::warn!("Personal microphone stopped: {error}");
+        session::deliver(&self.handler.get_id(), &microphone::status(run, "error", error));
     }
 
     // Start a voice call recorder, records audio and send to remote
@@ -757,6 +889,12 @@ impl<T: InvokeUiSession> Remote<T> {
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
         match data {
+            #[cfg(all(target_os = "android", feature = "personal"))]
+            Data::RefreshPersonalStream => {
+                if let Some(stream) = self.personal_stream.as_mut() {
+                    stream.apply(&self.handler.lc, peer, self.is_connected).await;
+                }
+            }
             Data::Close => {
                 self.send_close_reason(peer, "").await;
                 return false;
@@ -799,6 +937,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Data::Message(msg) => {
+                #[cfg(all(target_os = "android", feature = "personal"))]
+                if !self.prepare_personal_microphone(&msg) {
+                    return true;
+                }
                 let msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
@@ -1344,6 +1486,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.elevation_requested = true;
             }
             Data::NewVoiceCall => {
+                #[cfg(all(target_os = "android", feature = "personal"))]
+                if let Some(capture) = self.personal_microphone.take() {
+                    self.personal_microphone_status(capture.run, "已切换到 RustDesk 语音通话");
+                }
                 let msg = new_voice_call_request(true);
                 // Save the voice call request timestamp for the further validation.
                 self.voice_call_request_timestamp = Some(
@@ -1556,11 +1702,22 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
-        }
+        let manual_fps = *custom_fps.lock().unwrap();
+        #[cfg(feature = "personal")]
+        let max_fps = crate::personal::MAX_VIDEO_FPS as usize;
+        #[cfg(not(feature = "personal"))]
+        let max_fps = 120;
+        let manual_fps = manual_fps.filter(|fps| (5..=max_fps).contains(fps));
+        let custom_fps = manual_fps.unwrap_or(30);
+        let keep_manual_fps = cfg!(all(feature = "personal", any(target_os = "android", test)))
+            && direct
+            && manual_fps.is_some();
+        let decoder_performance_optional = cfg!(all(
+            feature = "personal",
+            feature = "hwcodec",
+            feature = "flutter",
+            any(target_os = "android", test)
+        ));
         let inactive_threshold = 15;
         let max_queue_len = self
             .video_threads
@@ -1573,37 +1730,69 @@ impl<T: InvokeUiSession> Remote<T> {
             .iter()
             .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
             .map(|v| *v.1.decode_fps.read().unwrap())
+            .filter(|fps| !decoder_performance_optional || fps.is_some())
             .min()
             .flatten();
-        let Some(min_decode_fps) = min_decode_fps else {
+        if min_decode_fps.is_none() && !decoder_performance_optional {
             return;
-        };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
         }
+        let with_headroom = |fps: usize| if direct { fps * 9 / 10 } else { fps * 4 / 5 };
+        let limited_fps = min_decode_fps.map_or(custom_fps, |fps| with_headroom(fps).min(custom_fps));
         let last_auto_fps = self.last_auto_fps;
+        let current_fps = last_auto_fps.unwrap_or(custom_fps);
+        let mut unknown_active = false;
+        let mut unknown_backlogged = false;
+        let mut unknown_recovering = false;
+        let mut measured_limit = None::<usize>;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
-            let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
+            let (len, half_capacity) = {
+                let queue = thread.video_queue.read().unwrap();
+                (queue.len(), queue.capacity() / 2)
+            };
+            let decode_fps = *thread.decode_fps.read().unwrap();
+            if decoder_performance_optional
+                && decode_fps.is_none()
+                && ctl.inactive_counter < inactive_threshold
+            {
+                unknown_active = true;
+                let output_fps = real_fps_map
+                    .get(&display)
+                    .copied()
+                    .unwrap_or_default()
+                    .max(0) as usize;
+                if len > 1 {
+                    unknown_backlogged = true;
+                    ctl.idle_counter = 0;
+                    let pressure_threshold = (output_fps / 2).min(half_capacity).max(1);
+                    if output_fps > 0 && len > pressure_threshold {
+                        let target = with_headroom(output_fps).max((current_fps / 2).max(1));
+                        if target < current_fps {
+                            measured_limit =
+                                Some(measured_limit.map_or(target, |value| value.min(target)));
+                        }
+                    }
+                } else if output_fps >= current_fps - current_fps / 10 {
+                    ctl.idle_counter += 1;
+                    unknown_recovering |= ctl.idle_counter > 3;
+                } else {
+                    ctl.idle_counter = 0;
+                }
+                return None;
+            }
+            let decode_fps = decode_fps?;
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if len > 1 && current_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
             if len <= 1 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                if ctl.idle_counter > 3 && current_fps + 3 <= limited_fps {
                     return Some(true);
                 }
             }
@@ -1615,16 +1804,34 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
-            if auto_fps < 1 {
-                auto_fps = 1;
-            }
-            if Some(auto_fps) != last_auto_fps {
+        if !keep_manual_fps {
+            let known_target = if should_decrease && limited_fps < max_queue_len {
+                limited_fps / 2
+            } else {
+                limited_fps
+            };
+            let known_target = if unknown_active && should_decrease {
+                known_target.min(current_fps)
+            } else {
+                known_target
+            };
+            let auto_fps = if let Some(measured_limit) = measured_limit {
+                Some(measured_limit.min(known_target))
+            } else if min_decode_fps.is_some()
+                && (last_auto_fps.is_none()
+                    || should_decrease
+                    || (should_increase && !unknown_active))
+            {
+                Some(known_target)
+            } else if unknown_recovering && !unknown_backlogged && current_fps < limited_fps {
+                Some((current_fps + (current_fps / 10).max(3)).min(limited_fps))
+            } else {
+                None
+            };
+            if let Some(auto_fps) = auto_fps
+                .map(|fps| fps.max(1))
+                .filter(|fps| Some(*fps) != last_auto_fps)
+            {
                 let mut misc = Misc::new();
                 misc.set_option(OptionMessage {
                     custom_fps: auto_fps as _,
@@ -1642,7 +1849,8 @@ impl<T: InvokeUiSession> Remote<T> {
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
+            let half_capacity = video_queue.capacity() / 2;
+            let tolerable = min_decode_fps.map_or(half_capacity, |fps| fps.min(half_capacity));
             if ctl.refresh_times < 20 // enough
                     && (video_queue.len() > tolerable
                             && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
@@ -1694,10 +1902,49 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
-        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+    async fn handle_msg_from_peer(
+        &mut self,
+        data: hbb_common::bytes::BytesMut,
+        peer: &mut Stream,
+        #[cfg(feature = "personal")] share_video_buffer: bool,
+    ) -> bool {
+        #[cfg(feature = "personal")]
+        let data_len = data.len();
+        #[cfg(feature = "personal")]
+        let message = if share_video_buffer {
+            personal_video_message::parse_direct_packet(data)
+        } else {
+            Message::parse_from_bytes(&data)
+        };
+        #[cfg(not(feature = "personal"))]
+        let message = Message::parse_from_bytes(&data);
+        if let Ok(msg_in) = message {
             match msg_in.union {
+                #[cfg(feature = "personal")]
+                Some(message::Union::PersonalSession(event)) => {
+                    if self.handler.is_default() {
+                        match crate::personal::session::validate_peer_event(&event.json) {
+                            Ok(()) => self.handler.handle_personal_event(&event.json),
+                            Err(error) => hbb_common::throttled_log!(
+                                Duration::from_secs(5), warn, "Invalid personal session response: {error}"
+                            ),
+                        }
+                    }
+                }
                 Some(message::Union::VideoFrame(vf)) => {
+                    #[cfg(feature = "personal")]
+                    {
+                        self.video_message_bytes += data_len;
+                        let frames = match vf.union.as_ref() {
+                            Some(
+                            video_frame::Union::Vp8s(frames) | video_frame::Union::Vp9s(frames)
+                            | video_frame::Union::Av1s(frames) | video_frame::Union::H264s(frames)
+                            | video_frame::Union::H265s(frames),
+                            ) => frames.frames.len(),
+                            _ => 0,
+                        };
+                        *self.video_frames_received.entry(vf.display as usize).or_default() += frames;
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
@@ -1771,6 +2018,21 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
+                        #[cfg(feature = "personal")]
+                        if self.handler.is_default() {
+                            let updated_fps = {
+                                let mut lc = self.handler.lc.write().unwrap();
+                                lc.personal_profile_fps()
+                                    .filter(|fps| {
+                                        let negotiated = (*fps).min(lc.personal_peer_max_fps());
+                                        *lc.custom_fps.lock().unwrap() != Some(negotiated as usize)
+                                    })
+                                    .map(|fps| lc.set_custom_fps(fps, false))
+                            };
+                            if let Some(message) = updated_fps {
+                                allow_err!(peer.send(&message).await);
+                            }
+                        }
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2331,6 +2593,15 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
+                        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                        if s.width > 0 && s.height > 0 {
+                            if let Some(display) = self.handler.lc.write().unwrap().peer_info.as_mut()
+                                .and_then(|peer| peer.displays.get_mut(s.display as usize))
+                            {
+                                display.width = s.width;
+                                display.height = s.height;
+                            }
+                        }
                         self.handler.handle_peer_switch_display(&s);
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
@@ -2478,6 +2749,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    #[cfg(all(target_os = "android", feature = "personal"))]
+                    if self.is_connected && !t.from_client && t.last_delay > 0 {
+                        if let Some(stream) = self.personal_stream.as_mut() {
+                            stream.observe_delay(t.last_delay);
+                        }
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -2567,6 +2844,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {
+                    #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                    if let Some(peer) = self.handler.lc.write().unwrap().peer_info.as_mut() {
+                        peer.displays.clone_from(&pi.displays);
+                    }
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
                 }
@@ -2908,6 +3189,8 @@ impl<T: InvokeUiSession> Remote<T> {
             video_receiver,
             video_queue,
             decode_fps,
+            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+            frame_count.clone(),
             self.chroma.clone(),
             discard_queue,
             move |display: usize,
@@ -3243,7 +3526,9 @@ mod tests {
             },
         );
 
-        for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+        let direct = !cfg!(feature = "personal");
+        let automatic_cap = if direct { 20 } else { 18 };
+        for (manual_fps, expected) in [(None, automatic_cap), (Some(90), 90), (None, automatic_cap)] {
             if let Some(fps) = manual_fps {
                 let lc = &remote.handler.lc;
                 let msg = lc.write().unwrap().set_custom_fps(fps, false);
@@ -3252,7 +3537,7 @@ mod tests {
                     .await;
             } else {
                 remote
-                    .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+                    .fps_control(direct, HashMap::from([(0, 20)]), &mut peer)
                     .await;
             }
             let bytes = timeout(1000, far.next())
@@ -3263,6 +3548,239 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+
+    #[cfg(feature = "personal")]
+    #[tokio::test]
+    async fn personal_direct_keeps_the_manual_cap_while_relay_adapts() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: queue.clone(),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(100))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        let manual_update = remote
+            .handler
+            .lc
+            .write()
+            .unwrap()
+            .set_custom_fps(144, false);
+        remote
+            .handle_msg_from_ui(Data::Message(manual_update), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 144);
+
+        for _ in 0..8 {
+            queue.read().unwrap().push(VideoFrame::new()).unwrap();
+        }
+        remote
+            .fps_control(true, HashMap::from([(0, 135)]), &mut peer)
+            .await;
+        assert!(timeout(100, far.next()).await.is_err());
+
+        remote
+            .fps_control(false, HashMap::from([(0, 100)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 80);
+    }
+
+    #[cfg(all(feature = "personal", feature = "hwcodec"))]
+    #[tokio::test]
+    async fn android_decoder_without_performance_data_adapts_to_its_backlog() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (local_send, mut local_recv) = mpsc::unbounded_channel();
+        *remote.handler.sender.write().unwrap() = Some(local_send);
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        for _ in 0..=client::VIDEO_QUEUE_SIZE / 2 {
+            queue.read().unwrap().push(VideoFrame::new()).unwrap();
+        }
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: queue.clone(),
+                video_sender: video_sender.clone(),
+                decode_fps: Default::default(),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        remote.fps_control(true, HashMap::new(), &mut peer).await;
+        assert!(
+            matches!(local_recv.try_recv(), Ok(Data::Message(msg)) if msg.misc().refresh_video())
+        );
+        assert!(timeout(100, far.next()).await.is_err());
+
+        let known_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        remote.video_threads.insert(
+            1,
+            VideoThread {
+                video_queue: known_queue.clone(),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(25))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        remote
+            .fps_control(true, HashMap::from([(0, 20), (1, 30)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 18);
+
+        while queue.read().unwrap().pop().is_some() {}
+        for _ in 0..13 {
+            known_queue.read().unwrap().push(VideoFrame::new()).unwrap();
+        }
+        remote
+            .fps_control(true, HashMap::from([(0, 18), (1, 18)]), &mut peer)
+            .await;
+        while known_queue.read().unwrap().pop().is_some() {}
+        for output_fps in [0, 0, 0, 17, 17, 17] {
+            remote
+                .fps_control(true, HashMap::from([(0, output_fps), (1, 17)]), &mut peer)
+                .await;
+        }
+        assert!(timeout(100, far.next()).await.is_err());
+        remote
+            .fps_control(true, HashMap::from([(0, 18), (1, 18)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 21);
+
+        let manual_update = {
+            let mut config = remote.handler.lc.write().unwrap();
+            config.peer_info = Some(PeerInfo {
+                platform_additions: r#"{"personal_max_fps":480}"#.into(),
+                ..Default::default()
+            });
+            config.set_custom_fps(480, false)
+        };
+        remote
+            .handle_msg_from_ui(Data::Message(manual_update), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 480);
+
+        remote.video_threads.remove(&1);
+        for _ in 0..=client::VIDEO_QUEUE_SIZE / 2 {
+            queue.read().unwrap().push(VideoFrame::new()).unwrap();
+        }
+        remote
+            .fps_control(false, HashMap::from([(0, 300)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 240);
+    }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn personal_fps_request_uses_the_authorized_sender_capability() {
+        let mut config = crate::client::LoginConfigHandler::default();
+        assert_eq!(
+            config.set_custom_fps(480, false).misc().option().custom_fps,
+            144
+        );
+        config.peer_info = Some(PeerInfo {
+            platform_additions: r#"{"personal_max_fps":480}"#.to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(
+            config.set_custom_fps(480, false).misc().option().custom_fps,
+            480
+        );
+    }
+
+    #[cfg(feature = "personal")]
+    #[tokio::test]
+    async fn personal_default_fps_survives_login_and_an_explicit_peer_choice() {
+        use hbb_common::config::OVERWRITE_DISPLAY_SETTINGS;
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let key = crate::personal::DEFAULT_VIDEO_FPS_OPTION;
+        let id = format!("test-personal-fps-{}", uuid::Uuid::new_v4());
+        let (old, legacy) = {
+            let mut overrides = OVERWRITE_DISPLAY_SETTINGS.write().unwrap();
+            (
+                overrides.insert(key.into(), String::new()),
+                overrides.insert(keys::OPTION_CUSTOM_FPS.into(), String::new()),
+            )
+        };
+        crate::ui_interface::set_peer_flutter_option(id.clone(), "show-quality-monitor".into(), "Y".into());
+        {
+            let mut handler = remote.handler.lc.write().unwrap();
+            handler.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, None, "");
+            assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 30);
+            for (saved, expected) in [("30", 30), ("60.0", 60)] {
+                OVERWRITE_DISPLAY_SETTINGS
+                    .write()
+                    .unwrap()
+                    .insert(keys::OPTION_CUSTOM_FPS.into(), saved.into());
+                assert_eq!(handler.personal_profile_fps(), Some(expected));
+            }
+        }
+        OVERWRITE_DISPLAY_SETTINGS.write().unwrap().insert(key.into(), "240".into());
+        let device_fps = crate::ui_interface::get_peer_option(id.clone(), keys::OPTION_CUSTOM_FPS.into());
+        crate::ui_interface::set_peer_option(id.clone(), "personal-bitrate-mbps".into(), "18".into());
+        let mut handler = crate::client::LoginConfigHandler::default();
+        handler.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, None, "");
+        let first = handler.personal_profile_fps();
+        handler.handle_peer_info(&PeerInfo::default());
+        let saved = handler.load_config().options.get(keys::OPTION_CUSTOM_FPS).cloned();
+        handler.set_custom_fps(90, true);
+        handler.handle_peer_info(&PeerInfo::default());
+        let explicit = handler.personal_profile_fps();
+        PeerConfig::remove(&id);
+        {
+            let mut overrides = OVERWRITE_DISPLAY_SETTINGS.write().unwrap();
+            for (key, previous) in [(key, old), (keys::OPTION_CUSTOM_FPS, legacy)] {
+                if let Some(value) = previous {
+                    overrides.insert(key.into(), value);
+                } else {
+                    overrides.remove(key);
+                }
+            }
+        }
+        assert_eq!(
+            (device_fps.as_str(), first, saved, explicit),
+            ("240", Some(240), None, Some(90))
+        );
+
+        let (video_sender, _receiver) = std::sync::mpsc::channel();
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_sender,
+                video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
+                decode_fps: Arc::new(RwLock::new(Some(20))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        remote
+            .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(message.misc().option().custom_fps, 18);
     }
 }
 

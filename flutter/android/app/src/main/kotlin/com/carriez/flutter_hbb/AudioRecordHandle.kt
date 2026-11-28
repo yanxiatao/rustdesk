@@ -130,7 +130,7 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
         }
     }
 
-    private fun captureAudio(reader: AudioReader, recorder: AudioRecord) {
+    private fun captureAudio(reader: AudioReader, recorder: AudioRecord, micLease: Boolean) {
         try {
             while (audioRecordStat) {
                 reader.readSync(recorder)?.let {
@@ -143,6 +143,7 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
                 releaseRecorder(recorder)
             } finally {
                 releaseAudioFramePublisher()
+                if (micLease) MicrophoneLease.release(this)
                 Log.d(logTag, "Exit audio thread")
             }
         }
@@ -156,6 +157,7 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
             return false
         }
         var audioFramePublisherAcquired = false
+        var micLease = false
         return try {
             checkAudioReader()
             val reader = audioReader
@@ -164,12 +166,17 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
                 Log.d(logTag, "startAudioRecorder fail")
                 return false
             }
+            if (context.resources.getBoolean(R.bool.personal_build) &&
+                recorder.audioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
+                check(MicrophoneLease.acquire(this)) { "Local microphone is used by virtual microphone" }
+                micLease = true
+            }
             recorder.startRecording()
             if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 throw IllegalStateException("AudioRecord failed to enter recording state")
             }
             audioRecordStat = true
-            val captureThread = thread(start = false) { captureAudio(reader, recorder) }
+            val captureThread = thread(start = false) { captureAudio(reader, recorder, micLease) }
             acquireAudioFramePublisher()
             audioFramePublisherAcquired = true
             audioThread = captureThread
@@ -185,6 +192,7 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
                 if (audioFramePublisherAcquired) {
                     releaseAudioFramePublisher()
                 }
+                if (micLease) MicrophoneLease.release(this)
             }
             false
         }
@@ -228,6 +236,11 @@ class AudioRecordHandle(private var context: Context, private var isVideoStart: 
 
     @RequiresApi(Build.VERSION_CODES.M)
     fun switchToVoiceCall(mediaProjection: MediaProjection?): Boolean {
+        if (!isVoiceCallActive() && context.resources.getBoolean(R.bool.personal_build) &&
+            !MicrophoneLease.available()) {
+            Log.w(logTag, "Local microphone is already used by virtual microphone")
+            return false
+        }
         audioRecorder?.let {
             if (it.getAudioSource() == MediaRecorder.AudioSource.VOICE_COMMUNICATION) {
                 return true

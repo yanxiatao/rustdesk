@@ -26,6 +26,7 @@ import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
+import 'package:flutter_hbb/models/personal_session.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
@@ -133,6 +134,7 @@ class FfiModel with ChangeNotifier {
   Timer? waitForImageTimer;
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
+  bool terminalReady = false;
 
   Timer? timerScreenshot;
 
@@ -249,6 +251,7 @@ class FfiModel with ChangeNotifier {
 
   clear() {
     _pi = PeerInfo();
+    terminalReady = false;
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
     _secure = null;
@@ -344,6 +347,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        parent.target?.qualityMonitorModel.clearPersonalSession();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -367,6 +371,25 @@ class FfiModel with ChangeNotifier {
             .receive(int.parse(evt['id'] as String), evt['text'] ?? '');
       } else if (name == 'terminal_response') {
         parent.target?.routeTerminalResponse(evt);
+      } else if (name == 'personal_session') {
+        final raw = evt['json'] as String;
+        dispatchPersonalSessionEvent(sessionId, raw);
+        final value = jsonDecode(raw) as Map<String, dynamic>;
+        if (value['type'] == 'video_texture') {
+          final ffi = parent.target;
+          if (ffi != null && !ffi.closed) {
+            ffi.qualityMonitorModel.updatePersonalVideoSize(value, encoded: false);
+            await ffi.imageModel.setAndroidTexture(value);
+            if ((value['texture'] as int) >= 0) await ffi.onEvent2UIRgba();
+          }
+        } else if (value['type'] == 'video_stats') {
+          parent.target?.qualityMonitorModel.updatePersonalVideo(value);
+        } else if (value['type'] == 'display') {
+          parent.target?.qualityMonitorModel.updatePersonalDisplayMode(value);
+        } else if (value['type'] == 'encoded_size' || value['type'] == 'decoded_size') {
+          parent.target?.qualityMonitorModel.updatePersonalVideoSize(
+              value, encoded: value['type'] == 'encoded_size');
+        }
       } else if (name == 'file_dir') {
         parent.target?.fileModel.receiveFileDir(evt);
       } else if (name == 'empty_dirs') {
@@ -785,6 +808,7 @@ class FfiModel with ChangeNotifier {
 
   Future<void> updateCurDisplay(SessionID sessionId,
       {updateCursorPos = false}) async {
+    if (isAndroid) parent.target?.imageModel._refreshAndroidTexture();
     final newRect = displaysRect();
     if (newRect == null) {
       return;
@@ -1116,6 +1140,7 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    terminalReady = false;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1414,6 +1439,7 @@ class FfiModel with ChangeNotifier {
     if (connType == ConnType.fileTransfer) {
       parent.target?.fileModel.onReady();
     } else if (connType == ConnType.terminal) {
+      terminalReady = true;
       // Call onReady on all registered terminal models
       final models = parent.target?._terminalModels.values ?? [];
       for (final model in models) {
@@ -1851,10 +1877,12 @@ class FfiModel with ChangeNotifier {
 
 class VirtualMouseMode with ChangeNotifier {
   bool _showVirtualMouse = false;
+  bool _showVirtualMouseWheel = true;
   double _virtualMouseScale = 1.0;
   bool _showVirtualJoystick = false;
 
   bool get showVirtualMouse => _showVirtualMouse;
+  bool get showVirtualMouseWheel => _showVirtualMouseWheel;
   double get virtualMouseScale => _virtualMouseScale;
   bool get showVirtualJoystick => _showVirtualJoystick;
 
@@ -1891,6 +1919,8 @@ class VirtualMouseMode with ChangeNotifier {
   void loadOptions() {
     _showVirtualMouse =
         bind.mainGetLocalOption(key: kOptionShowVirtualMouse) == 'Y';
+    _showVirtualMouseWheel =
+        bind.mainGetLocalOption(key: kOptionShowVirtualMouseWheel) != 'N';
     _virtualMouseScale = double.tryParse(
             bind.mainGetLocalOption(key: kOptionVirtualMouseScale)) ??
         1.0;
@@ -1906,6 +1936,14 @@ class VirtualMouseMode with ChangeNotifier {
         bind.mainGetLocalOption(key: kOptionShowVirtualMouse) == 'Y');
   }
 
+  Future<void> setVirtualMouseWheelVisible(bool visible) async {
+    await bind.mainSetLocalOption(
+        key: kOptionShowVirtualMouseWheel, value: visible ? 'Y' : 'N');
+    _showVirtualMouseWheel =
+        bind.mainGetLocalOption(key: kOptionShowVirtualMouseWheel) != 'N';
+    notifyListeners();
+  }
+
   Future<void> toggleVirtualJoystick() async {
     await bind.mainSetLocalOption(
         key: kOptionShowVirtualJoystick,
@@ -1915,8 +1953,48 @@ class VirtualMouseMode with ChangeNotifier {
   }
 }
 
+typedef _AndroidTexture = ({int id, int width, int height});
+
 class ImageModel with ChangeNotifier {
   ui.Image? _image;
+  Map<int, _AndroidTexture>? _androidTextures;
+
+  _AndroidTexture? get _currentTexture =>
+      _androidTextures?[parent.target?.ffiModel.pi.currentDisplay];
+  int? get androidTextureId => _currentTexture?.id;
+  int get androidTextureWidth => _currentTexture?.width ?? 0;
+  int get androidTextureHeight => _currentTexture?.height ?? 0;
+
+  void _refreshAndroidTexture() {
+    if (_androidTextures?.isNotEmpty == true) notifyListeners();
+  }
+
+  Future<void> setAndroidTexture(Map<String, dynamic> event) async {
+    final ffi = parent.target;
+    if (ffi == null || ffi.closed) return;
+    final display = event['display'] as int;
+    final texture = event['texture'] as int;
+    final peer = ffi.id;
+    final textures = _androidTextures ??= {};
+    final first = !textures.containsKey(display);
+    if (texture < 0) {
+      textures.remove(display);
+    } else {
+      textures[display] = (
+        id: texture,
+        width: event['width'] as int,
+        height: event['height'] as int,
+      );
+    }
+    if (display != ffi.ffiModel.pi.currentDisplay) return;
+    if (texture >= 0) {
+      _image?.dispose();
+      _image = null;
+      if (first) await initializeCursorAndCanvas(ffi);
+    }
+    if (ffi.closed || ffi.id != peer) return;
+    notifyListeners();
+  }
 
   ui.Image? get image => _image;
 
@@ -1991,7 +2069,18 @@ class ImageModel with ChangeNotifier {
       image?.dispose();
       return;
     }
-    await update(image);
+    if (isAndroid || _androidTextures != null) {
+      await update(image, isCurrentSession: () {
+        final ffi = parent.target;
+        return ffi != null &&
+            !ffi.closed &&
+            ffi.id == pid &&
+            (_androidTextures == null ||
+                (ffi.ffiModel.pi.currentDisplay == display && androidTextureId == null));
+      });
+    } else {
+      await update(image);
+    }
   }
 
   Future<void> update(ui.Image? image,
@@ -2022,6 +2111,10 @@ class ImageModel with ChangeNotifier {
 
   // mobile only
   double get maxScale {
+    if (androidTextureId != null) {
+      final size = parent.target!.canvasModel.getSize();
+      return max(1.5, max(size.width / androidTextureWidth, size.height / androidTextureHeight));
+    }
     if (_image == null) return 1.5;
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
@@ -2031,6 +2124,10 @@ class ImageModel with ChangeNotifier {
 
   // mobile only
   double get minScale {
+    if (androidTextureId != null) {
+      final size = parent.target!.canvasModel.getSize();
+      return min(size.width / androidTextureWidth, size.height / androidTextureHeight) / 1.5;
+    }
     if (_image == null) return 1.5;
     final size = parent.target!.canvasModel.getSize();
     final xscale = size.width / _image!.width;
@@ -2052,6 +2149,7 @@ class ImageModel with ChangeNotifier {
   }
 
   void disposeImage() {
+    _androidTextures = null;
     _image?.dispose();
     _image = null;
   }
@@ -2735,7 +2833,7 @@ class CanvasModel with ChangeNotifier {
 
   // mobile only
   updateScale(double v, Offset focalPoint) {
-    if (parent.target?.imageModel.image == null) return;
+    if (parent.target?.imageModel.image == null && parent.target?.imageModel.androidTextureId == null) return;
     final s = _scale;
     _scale *= v;
     final maxs = parent.target?.imageModel.maxScale ?? 1;
@@ -3366,7 +3464,7 @@ class CursorModel with ChangeNotifier {
     }
     double dx = delta.dx;
     double dy = delta.dy;
-    if (parent.target?.imageModel.image == null) return;
+    if (parent.target?.imageModel.image == null && parent.target?.imageModel.androidTextureId == null) return;
     final scale = parent.target?.canvasModel.scale ?? 1.0;
     dx /= scale;
     dy /= scale;
@@ -3891,7 +3989,10 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  int? requestedFps;
+  Map<String, dynamic> receivedFps = {};
   String? speed;
+  int? videoBitrateKbps;
   String? fps;
   String? delay;
   String? targetBitrate;
@@ -3900,6 +4001,126 @@ class QualityMonitorData {
 }
 
 class QualityMonitorModel with ChangeNotifier {
+  String? _personalStreamPolicy;
+  String? get personalStreamPolicy => switch (_personalStreamPolicy) {
+        'lan' => parent.target?.ffiModel.pi.platformAdditions['personal_lan_high_bitrate'] == true
+            ? '局域网高码率'
+            : '局域网直连',
+        'saver' => '省流',
+        'normal' => '常规',
+        _ => null,
+      };
+
+  String? personalDecoder;
+  String? personalRenderPath;
+  String? personalOutputFps;
+  String? personalDecodeMs;
+  (int, int, int)? personalDisplayMode;
+  int? _personalDisplayIndex;
+  final _personalDesktopModes = <int, (int, int, int)>{};
+  final _personalEncodedSizes = <int, (int, int)>{};
+  final _personalDecodedSizes = <int, (int, int)>{};
+
+  void clearPersonalSession() {
+    _personalStreamPolicy = null;
+    personalDisplayMode = null;
+    _personalDisplayIndex = null;
+    _personalDesktopModes.clear();
+    _personalEncodedSizes.clear();
+    _personalDecodedSizes.clear();
+    personalDecoder = null;
+    personalRenderPath = null;
+    personalOutputFps = null;
+    personalDecodeMs = null;
+    _data.requestedFps = null;
+    _data.receivedFps.clear();
+    _data.videoBitrateKbps = null;
+    notifyListeners();
+  }
+
+  void updatePersonalDisplayMode(Map<String, dynamic> event) {
+    final display = event['display'];
+    final width = event['width'];
+    final height = event['height'];
+    final hz = event['hz'];
+    if (event['enabled'] == true && display is int && width is int &&
+        height is int && hz is int && width > 0 && height > 0 && hz > 0) {
+      final size = (width, height);
+      if (_personalEncodedSizes[display] != size) _personalEncodedSizes.remove(display);
+      if (_personalDecodedSizes[display] != size) _personalDecodedSizes.remove(display);
+      _personalDisplayIndex = display;
+      personalDisplayMode = (width, height, hz);
+    } else {
+      _personalDesktopModes.remove(_personalDisplayIndex);
+      _personalEncodedSizes.remove(_personalDisplayIndex);
+      _personalDecodedSizes.remove(_personalDisplayIndex);
+      _personalDisplayIndex = null;
+      personalDisplayMode = null;
+    }
+    notifyListeners();
+  }
+
+  void updatePersonalVideoSize(Map<String, dynamic> event, {required bool encoded}) {
+    final display = event['display'];
+    final count = parent.target?.ffiModel.pi.displays.length ?? 0;
+    if (display is! int || display < 0 || display >= count) return;
+    final sizes = encoded ? _personalEncodedSizes : _personalDecodedSizes;
+    if (event['texture'] == -1) {
+      if (sizes.remove(display) != null) notifyListeners();
+      return;
+    }
+    final width = event['width'];
+    final height = event['height'];
+    if (width is! int || height is! int || width <= 0 || height <= 0) return;
+    final size = (width, height);
+    var changed = sizes[display] != size;
+    sizes[display] = size;
+    if (encoded) {
+      final width = event['display_width'];
+      final height = event['display_height'];
+      final hz = event['display_hz'];
+      if (width is int && width > 0 && height is int && height > 0 &&
+          hz is int && hz > 1) {
+        final mode = (width, height, hz);
+        changed = changed || _personalDesktopModes[display] != mode;
+        _personalDesktopModes[display] = mode;
+      } else if (_personalDesktopModes.remove(display) != null) {
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
+  }
+
+  String? get personalActiveMode {
+    final display = parent.target?.ffiModel.pi.currentDisplay;
+    final mode = display == _personalDisplayIndex
+        ? personalDisplayMode
+        : _personalDesktopModes[display];
+    return mode == null ? null : '${mode.$1}×${mode.$2} @ ${mode.$3} Hz';
+  }
+
+  String? get personalEncodedSize {
+    final size = _personalEncodedSizes[parent.target?.ffiModel.pi.currentDisplay];
+    return size == null ? null : '${size.$1}×${size.$2}';
+  }
+
+  String? get personalDecodedSize {
+    final size = _personalDecodedSizes[parent.target?.ffiModel.pi.currentDisplay];
+    return size == null ? null : '${size.$1}×${size.$2}';
+  }
+
+  void updatePersonalVideo(Map<String, dynamic> event) {
+    final selected = parent.target?.ffiModel.pi.currentDisplay;
+    final display = event['display'];
+    if (display is int && selected != kAllDisplayValue && selected != display) {
+      return;
+    }
+    personalDecoder = event['decoder'] as String?;
+    personalRenderPath = event['path'] as String?;
+    personalOutputFps = (event['fps'] as num?)?.toStringAsFixed(1);
+    personalDecodeMs = (event['decode_ms'] as num?)?.toStringAsFixed(2);
+    notifyListeners();
+  }
   WeakReference<FFI> parent;
 
   QualityMonitorModel(this.parent);
@@ -3908,6 +4129,34 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+
+  String? get personalReceivedFps {
+    final pi = parent.target?.ffiModel.pi;
+    final fps = _data.receivedFps;
+    if (pi == null || fps.isEmpty) return null;
+    if (pi.currentDisplay != kAllDisplayValue) {
+      return fps[pi.currentDisplay.toString()]?.toString();
+    }
+    return [
+      for (var display = 0; display < pi.displays.length; display++)
+        (fps[display.toString()] ?? 0).toString(),
+    ].join(' ');
+  }
+
+  String? get personalResolution {
+    final displays = parent.target?.ffiModel.pi.getCurDisplays();
+    if (displays == null || displays.isEmpty) return null;
+    return displays.map((display) => '${display.width}×${display.height}').join(' / ');
+  }
+
+  String? get personalTransport {
+    final model = parent.target?.ffiModel;
+    final direct = model?.direct;
+    if (model == null || direct == null) return null;
+    final route = direct ? '直连' : '中继';
+    final transport = model.cachedPeerData.streamType;
+    return transport.isEmpty ? route : '$route · $transport';
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
@@ -3933,6 +4182,22 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      final policy = evt['personal_stream_policy'];
+      if (policy is String && const {'lan', 'saver', 'normal'}.contains(policy)) {
+        _personalStreamPolicy = policy;
+      }
+      final requestedFps = evt['requested_fps'];
+      if (requestedFps is String && requestedFps.isNotEmpty) {
+        _data.requestedFps = int.tryParse(requestedFps);
+      }
+      final receivedFps = evt['received_fps'];
+      if (receivedFps is String && receivedFps.isNotEmpty) {
+        _data.receivedFps = jsonDecode(receivedFps) as Map<String, dynamic>;
+      }
+      final videoBitrate = evt['video_bitrate_kbps'];
+      if (videoBitrate is String && videoBitrate.isNotEmpty) {
+        _data.videoBitrateKbps = int.tryParse(videoBitrate);
+      }
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
@@ -4100,6 +4365,8 @@ class FFI {
 
   /// Mobile reuse FFI
   void mobileReset() {
+    inputModel.initRelativeMouseMode();
+    qualityMonitorModel.clearPersonalSession();
     ffiModel.resetRestartReconnectState();
     ffiModel.waitForFirstImage.value = true;
     ffiModel.isRefreshing = false;
@@ -4386,7 +4653,7 @@ class FFI {
       model.dispose();
     }
     _terminalModels.clear();
-    if (imageModel.image != null && !isWebDesktop) {
+    if ((imageModel.image != null || imageModel.androidTextureId != null) && !isWebDesktop) {
       await setCanvasConfig(
           sessionId,
           cursorModel.x,
@@ -4398,7 +4665,7 @@ class FFI {
     }
     imageModel.callbacksOnFirstImage.clear();
     shortcutModel.clear();
-    await imageModel.update(null);
+    imageModel.disposeImage();
     cursorModel.clear();
     ffiModel.clear();
     canvasModel.clear();

@@ -81,6 +81,8 @@ protobuf {
     }
 }
 
+def personalBuild = System.getenv("RUSTDESK_PERSONAL_BUILD") == "1"
+
 android {
     namespace "com.carriez.flutter_hbb"
     compileSdkVersion 36
@@ -89,6 +91,14 @@ android {
 
         main.proto.srcDirs += '../../../libs/base/protos'
         main.proto.includes += "message.proto"
+
+        if (personalBuild) {
+            configureEach {
+                if (name in ["debug", "profile", "release"]) {
+                    res.srcDir "src/personal/res"
+                }
+            }
+        }
     }
 
     compileOptions {
@@ -100,10 +110,12 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId "com.carriez.flutter_hbb"
-        if (System.getenv("RUSTDESK_PERSONAL_BUILD") == "1") {
+        resValue "bool", "personal_build", personalBuild.toString()
+        manifestPlaceholders["launcherRoundIcon"] = personalBuild ? "@mipmap/ic_launcher_round" : "@mipmap/ic_launcher"
+        if (personalBuild) {
             applicationIdSuffix ".personal"
         }
-        minSdkVersion 22
+        minSdkVersion(personalBuild ? 23 : 22)
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName

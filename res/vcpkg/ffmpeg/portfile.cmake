@@ -190,7 +190,6 @@ elseif(VCPKG_TARGET_IS_IOS)
 elseif(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "Android")
     string(APPEND OPTIONS "\
 --target-os=android \
---disable-asm \
 --disable-iconv \
 --enable-jni \
 --enable-mediacodec \

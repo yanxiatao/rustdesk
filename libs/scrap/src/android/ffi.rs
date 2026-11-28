@@ -563,3 +563,23 @@ pub fn personal_credential(value: &str, seal: bool) -> hbb_common::ResultType<St
     }
     result.context("Android Keystore failed to protect the personal profile")
 }
+
+pub fn personal_stream_route(local: &[u8], remote: &[u8]) -> hbb_common::ResultType<i32> {
+    use hbb_common::anyhow::Context;
+
+    let context = APPLICATION_CONTEXT.read().unwrap().clone()
+        .context("Android application context is unavailable")?;
+    let vm = JVM.read().unwrap();
+    let vm = vm.as_ref().context("Android VM is unavailable")?;
+    let mut env = vm.attach_current_thread_as_daemon()?;
+    let result = env.with_local_frame(4, |env| -> JniResult<i32> {
+        let local = env.byte_array_from_slice(local)?;
+        let remote = env.byte_array_from_slice(remote)?;
+        env.call_method(&context, "rustPersonalStreamRoute", "([B[B)I",
+            &[JValue::Object(&local), JValue::Object(&remote)])?.i()
+    });
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result.context("Cannot read the active Android network route")
+}

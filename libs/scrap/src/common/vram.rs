@@ -200,6 +200,36 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
+    #[cfg(windows)]
+    pub(crate) fn new_with_framerate(config: VRamEncoderConfig, framerate: i32) -> ResultType<Self> {
+        let bitrate = Self::bitrate(
+            config.feature.data_format,
+            config.width,
+            config.height,
+            config.quality,
+        );
+        let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+        let ctx = EncodeContext {
+            f: config.feature.clone(),
+            d: DynamicContext {
+                device: Some(config.device.device),
+                width: config.width as _,
+                height: config.height as _,
+                kbitrate: bitrate as _,
+                framerate,
+                gop,
+            },
+        };
+        let encoder = Encoder::new(ctx.clone())
+            .map_err(|_| anyhow!("Failed to create encoder"))?;
+        Ok(Self {
+            encoder,
+            ctx,
+            format: config.feature.data_format,
+            bitrate,
+        })
+    }
+
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)

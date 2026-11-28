@@ -87,6 +87,12 @@ impl EncoderApi for VpxEncoder {
                 // https://developers.google.com/media/vp9/bitrate-modes/
                 // Constant Bitrate mode (CBR) is recommended for live streaming with VP9.
                 c.rc_end_usage = vpx_rc_mode::VPX_CBR;
+                #[cfg(feature = "personal")]
+                if config.codec == VpxVideoCodecId::VP9 {
+                    // We flush each input. libvpx's low-motion CBR golden refresh
+                    // interval can reach 15 frames and is capped at lag - 1.
+                    c.g_lag_in_frames = c.g_lag_in_frames.min(16);
+                }
                 if let Some(keyframe_interval) = config.keyframe_interval {
                     c.kf_min_dist = 0;
                     c.kf_max_dist = keyframe_interval as _;

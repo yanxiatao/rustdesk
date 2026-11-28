@@ -52,7 +52,10 @@ mod clipboard;
 pub mod core_main;
 mod custom_server;
 mod lang;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    not(any(target_os = "android", target_os = "ios")),
+    all(target_os = "android", feature = "personal")
+))]
 mod port_forward;
 mod port_forward_mux;
 

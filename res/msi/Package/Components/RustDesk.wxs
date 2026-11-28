@@ -15,7 +15,9 @@
 		<CustomAction Id="RemoveRuntimeGeneratedFiles.SetParam" Return="check" Property="RemoveRuntimeGeneratedFiles" Value="[INSTALLFOLDER_INNER]" />
 		<CustomAction Id="AddFirewallRules.SetParam" Return="check" Property="AddFirewallRules" Value="1[INSTALLFOLDER_INNER]$(var.Product).exe" />
 		<CustomAction Id="RemoveFirewallRules.SetParam" Return="check" Property="RemoveFirewallRules" Value="0[INSTALLFOLDER_INNER]$(var.Product).exe" />
+		<?if $(var.Product) != "RustDeskPersonal" ?>
 		<CustomAction Id="CreateStartService.SetParam" Return="check" Property="CreateStartService" Value="$(var.Product);&quot;[INSTALLFOLDER_INNER]$(var.Product).exe&quot; --service" />
+		<?endif ?>
 		<CustomAction Id="TryStopDeleteService.SetParam" Return="check" Property="TryStopDeleteService" Value="$(var.Product)" />
 
 		<CustomAction Id="LaunchApp" ExeCommand="" Return="asyncNoWait" FileRef="App.exe" />
@@ -29,7 +31,9 @@
 		<CustomAction Id="SetPropertyServiceStop.SetParam.ConfigKey" Return="check" Property="ConfigKey" Value="stop-service" />
 		<CustomAction Id="SetPropertyServiceStop.SetParam.PropertyName" Return="check" Property="PropertyName" Value="STOP_SERVICE" />
 		<CustomAction Id="TryDeleteStartupShortcut.SetParam" Return="check" Property="ShortcutName" Value="$(var.Product) Tray" />
+		<?if $(var.Product) != "RustDeskPersonal" ?>
 		<CustomAction Id="RemoveAmyuniIdd.SetParam" Return="check" Property="RemoveAmyuniIdd" Value="[INSTALLFOLDER_INNER]" />
+		<?endif ?>
 		<!-- The app name comes first and is separated by '|', which cannot occur in a
 		     Windows path nor in a validated app name. wcautil's own delimiter is a
 		     literal wide char 128 that a Formatted value cannot carry, and [~] is
@@ -40,19 +44,33 @@
 		<CustomAction Id="UninstallPrinter.SetParam" Return="check" Property="UninstallPrinter" Value="[ProductName]" />
 		<InstallExecuteSequence>
 
-			<Custom Action="SetPropertyIsServiceRunning" After="InstallInitialize" Condition="Installed" />
-			<Custom Action="SetPropertyIsServiceRunning.SetParam.AppName" Before="SetPropertyIsServiceRunning" Condition="Installed" />
-			<Custom Action="SetPropertyIsServiceRunning.SetParam.PropertyName" Before="SetPropertyIsServiceRunning" Condition="Installed" />
+			<?if $(var.Product) = "RustDeskPersonal" ?>
+			<!-- Read the existing registration before a major upgrade removes the old product. -->
+			<?define QueryRunningAfter = "AppSearch" ?>
+			<?define QueryRunningWhen = "Installed OR PERSONAL_SCM_START" ?>
+			<?define ReadStopConfigWhen = "NOT Installed AND NOT PERSONAL_SCM_START" ?>
+			<?else ?>
+			<?define QueryRunningAfter = "InstallInitialize" ?>
+			<?define QueryRunningWhen = "Installed" ?>
+			<?define ReadStopConfigWhen = "NOT Installed" ?>
+			<?endif ?>
+			<Custom Action="SetPropertyIsServiceRunning" After="$(var.QueryRunningAfter)" Condition="$(var.QueryRunningWhen)" />
+			<Custom Action="SetPropertyIsServiceRunning.SetParam.AppName" Before="SetPropertyIsServiceRunning" Condition="$(var.QueryRunningWhen)" />
+			<Custom Action="SetPropertyIsServiceRunning.SetParam.PropertyName" Before="SetPropertyIsServiceRunning" Condition="$(var.QueryRunningWhen)" />
 
-			<Custom Action="SetPropertyServiceStop" After="InstallInitialize" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.ConfigFile" Before="SetPropertyServiceStop" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.ConfigKey" Before="SetPropertyServiceStop" Condition="NOT Installed" />
-			<Custom Action="SetPropertyServiceStop.SetParam.PropertyName" Before="SetPropertyServiceStop" Condition="NOT Installed" />
+			<Custom Action="SetPropertyServiceStop" After="InstallInitialize" Condition="$(var.ReadStopConfigWhen)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.ConfigFile" Before="SetPropertyServiceStop" Condition="$(var.ReadStopConfigWhen)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.ConfigKey" Before="SetPropertyServiceStop" Condition="$(var.ReadStopConfigWhen)" />
+			<Custom Action="SetPropertyServiceStop.SetParam.PropertyName" Before="SetPropertyServiceStop" Condition="$(var.ReadStopConfigWhen)" />
 
 			<!-- Do not call CreateStartService if is uninstalling. -->
 			<!-- (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE) means uninstalling. -->
+			<?if $(var.Product) = "RustDeskPersonal" ?>
+			<Custom Action="CreateStartService" Before="InstallFinalize" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND ((NOT STOP_SERVICE=&quot;&apos;Y&apos;&quot;) OR PERSONAL_SCM_START) AND (NOT CC_CONNECTION_TYPE=&quot;outgoing&quot;)" />
+			<?else ?>
 			<Custom Action="CreateStartService" Before="InstallFinalize" Condition="(NOT (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE)) AND (NOT STOP_SERVICE=&quot;&apos;Y&apos;&quot;) AND (NOT CC_CONNECTION_TYPE=&quot;outgoing&quot;)" />
 			<Custom Action="CreateStartService.SetParam" Before="CreateStartService" Condition="(NOT (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE)) AND (NOT STOP_SERVICE=&quot;&apos;Y&apos;&quot;) AND (NOT CC_CONNECTION_TYPE=&quot;outgoing&quot;)" />
+			<?endif ?>
 
 			<Custom Action="CustomActionHello" Before="InstallFinalize" />
 
@@ -99,8 +117,10 @@
 			<Custom Action="TerminateProcesses.SetParam" Before="TerminateProcesses"/>
 			<Custom Action="TerminateBrokers" Before="RemoveRuntimeGeneratedFiles"/>
 			<Custom Action="TerminateBrokers.SetParam" Before="TerminateBrokers"/>
+			<?if $(var.Product) != "RustDeskPersonal" ?>
 			<Custom Action="RemoveAmyuniIdd" Before="RemoveRuntimeGeneratedFiles"/>
 			<Custom Action="RemoveAmyuniIdd.SetParam" Before="RemoveAmyuniIdd"/>
+			<?endif ?>
 		</InstallExecuteSequence>
 
 		<!-- Shortcuts -->

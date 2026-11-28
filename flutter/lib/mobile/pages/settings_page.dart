@@ -16,6 +16,7 @@ import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
 import '../../consts.dart';
 import '../../models/model.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/deploy_dialog.dart';
 import '../../models/shortcut_model.dart';
@@ -619,11 +620,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(translate('Start on boot')),
           Text(
-              '* ${translate('Start the screen sharing service on boot, requires special permissions')}',
+              personalMode
+                  ? '开机后自动启动被控服务。首次分享屏幕时需授权录屏。'
+                  : '* ${translate('Start the screen sharing service on boot, requires special permissions')}',
               style: Theme.of(context).textTheme.bodySmall),
         ]),
         onToggle: (toValue) async {
-          if (toValue) {
+          if (toValue && !personalMode) {
             // 1. request kIgnoreBatteryOptimizations
             if (!await AndroidPermissionManager.check(
                 kRequestIgnoreBatteryOptimizations)) {
@@ -642,9 +645,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
 
             // (Optional) 3. request input permission
           }
+          final saved =
+              await gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, toValue);
+          if (!mounted) return;
+          if (!saved) {
+            showToast(translate('Failed'));
+            return;
+          }
           setState(() => _enableStartOnBoot = toValue);
-
-          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, toValue);
+          if (toValue && personalMode) {
+            await gFFI.serverModel.checkRequestNotificationPermission();
+          }
         }));
 
     if (!bind.isCustomClient()) {
@@ -1110,6 +1121,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   }
 
   Future<bool> canStartOnBoot() async {
+    if (personalMode) return true;
     // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW
     if (_hasIgnoreBattery && !_ignoreBatteryOpt) {
       return false;

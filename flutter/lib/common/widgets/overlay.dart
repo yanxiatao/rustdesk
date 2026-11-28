@@ -10,6 +10,7 @@ import '../../consts.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
 import '../../models/model.dart';
+import '../../models/personal_model.dart';
 import 'chat_page.dart';
 
 class DraggableChatWindow extends StatelessWidget {
@@ -595,7 +596,16 @@ class QualityMonitor extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
+                       if (personalMode) ...[
+                         _row("请求帧率上限",
+                             qualityMonitorModel.data.requestedFps?.toString() ?? '-'),
+                         _row("接收帧率", qualityMonitorModel.personalReceivedFps ?? '-'),
+                         if (qualityMonitorModel.personalOutputFps case final fps?)
+                           _row("输出帧率", fps)
+                         else
+                           _row("解码帧率", qualityMonitorModel.data.fps ?? '-'),
+                       ] else
+                         _row("FPS", qualityMonitorModel.data.fps ?? '-'),
                       // let delay be 0 if fps is 0
                       _row(
                           "Delay",
@@ -606,7 +616,26 @@ class QualityMonitor extends StatelessWidget {
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.webrtcTransport != null)
+                      if (personalMode) ...[
+                        _row("线路", qualityMonitorModel.personalTransport ?? '-'),
+                        _row("分辨率", qualityMonitorModel.personalResolution ?? '-'),
+                        if (qualityMonitorModel.personalActiveMode case final mode?)
+                          _row("被控屏模式", mode),
+                        if (qualityMonitorModel.personalEncodedSize case final size?)
+                          _row("编码画面", size),
+                        if (qualityMonitorModel.personalDecodedSize case final size?)
+                          _row("解码画面", size),
+                        if (qualityMonitorModel.personalRenderPath != null) ...[
+                          _row("解码器", qualityMonitorModel.personalDecoder ?? '-'),
+                          _row("渲染路径", qualityMonitorModel.personalRenderPath!),
+                          _row("解码至输出", qualityMonitorModel.personalDecodeMs == null ? '-' : '${qualityMonitorModel.personalDecodeMs} ms'),
+                        ],
+                        _row(
+                            "实测视频码率",
+                            qualityMonitorModel.data.videoBitrateKbps == null
+                                ? '-'
+                                : "${(qualityMonitorModel.data.videoBitrateKbps! / 1000).toStringAsFixed(2)} Mb/s"),
+                      ] else if (qualityMonitorModel.webrtcTransport != null)
                         _row("Transport",
                             qualityMonitorModel.webrtcTransport!),
                     ],

@@ -7,7 +7,10 @@ import 'package:flutter_hbb/models/personal_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
-double get sessionMaxFps => personalMode ? 144.0 : kMaxFps;
+import 'personal_device_fields.dart';
+
+double get sessionMaxFps =>
+    personalMode ? personalMaxVideoFps.toDouble() : kMaxFps;
 
 customImageQualityWidget(
     {required double initQuality,
@@ -164,7 +167,7 @@ customImageQualitySetting() {
           kDefaultFps);
   final isFpsFixed = isOptionFixed(fpsKey);
 
-  return customImageQualityWidget(
+  final qualityWidget = customImageQualityWidget(
       initQuality: initQuality,
       initFps: initFps,
       setQuality: isQuanlityFixed
@@ -178,8 +181,26 @@ customImageQualitySetting() {
           : (v) {
               bind.mainSetUserDefaultOption(key: fpsKey, value: v.toString());
             },
-      showFps: true,
+      showFps: !personalMode,
       showMoreQuality: true);
+  if (!personalMode) return qualityWidget;
+
+  final personalDefault =
+      bind.mainGetUserDefaultOption(key: personalDefaultVideoFpsOption);
+  return Column(
+    children: [
+      qualityWidget,
+      PersonalVideoFpsField(
+        fps: personalDefault.isEmpty ? initFps.round().toString() : personalDefault,
+        maxFps: personalMaxVideoFps,
+        enabled: !isFpsFixed && !isOptionFixed(personalDefaultVideoFpsOption),
+        onChanged: (fps) {
+          bind.mainSetUserDefaultOption(
+              key: personalDefaultVideoFpsOption, value: fps.toString());
+        },
+      ),
+    ],
+  );
 }
 
 List<Widget> ServerConfigImportExportWidgets(

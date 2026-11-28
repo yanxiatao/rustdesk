@@ -383,6 +383,17 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_flutter_option(&self, k: String, v: String) {
+        #[cfg(feature = "personal")]
+        if k == "personal-session-command" {
+            match crate::personal::session::command_message(&v) {
+                Ok(message) => self.send(Data::Message(message)),
+                Err(error) => {
+                    hbb_common::throttled_log!(std::time::Duration::from_secs(5), warn, "Invalid personal session command: {error}");
+                    crate::personal::session::deliver(&self.get_id(), &serde_json::json!({"type":"error", "message":error.to_string()}).to_string());
+                }
+            }
+            return;
+        }
         self.lc.write().unwrap().save_ui_flutter(k, v);
     }
 
@@ -497,6 +508,7 @@ impl<T: InvokeUiSession> Session<T> {
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
+        #[cfg(not(feature = "personal"))]
         if value != "custom" {
             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
             if custom_fps.unwrap_or(30) != 30 {
@@ -512,6 +524,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_custom_fps(&self, custom_fps: i32) {
+        #[cfg(feature = "personal")]
+        if !(5..=crate::personal::MAX_VIDEO_FPS).contains(&custom_fps) {
+            log::warn!("Invalid personal session frame rate: {custom_fps}");
+            return;
+        }
         let msg = self.lc.write().unwrap().set_custom_fps(custom_fps, true);
         self.send(Data::Message(msg));
     }
@@ -641,11 +658,73 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        #[cfg(feature = "personal")]
+        if k == crate::personal::DATA_SAVER_OPTION {
+            let enabled = match v.as_str() {
+                "Y" => true,
+                "" => false,
+                #[cfg(target_os = "android")]
+                "N" => false,
+                _ => {
+                    log::warn!("Invalid personal data-saver setting");
+                    return;
+                }
+            };
+            self.lc.write().unwrap().set_option(k, v);
+            #[cfg(target_os = "android")]
+            if self.refresh_mobile_stream() {
+                return;
+            }
+            let mut misc = Misc::new();
+            misc.set_option(OptionMessage {
+                personal_data_saver: Some(enabled),
+                ..Default::default()
+            });
+            let mut message = Message::new();
+            message.set_misc(misc);
+            self.send(Data::Message(message));
+            return;
+        }
+        #[cfg(feature = "personal")]
+        if k == "personal-bitrate-mbps" {
+            let limit = v
+                .parse::<u32>()
+                .ok()
+                .filter(|limit| (1..=500).contains(limit))
+                .or_else(|| v.is_empty().then_some(0));
+            let Some(limit) = limit else {
+                log::warn!("Invalid personal session bitrate limit");
+                return;
+            };
+            self.lc.write().unwrap().set_option(k, v);
+            #[cfg(target_os = "android")]
+            if self.refresh_mobile_stream() {
+                return;
+            }
+            let mut misc = Misc::new();
+            misc.set_option(OptionMessage {
+                personal_bitrate_kbps: Some(limit * 1000),
+                ..Default::default()
+            });
+            let mut message = Message::new();
+            message.set_misc(misc);
+            self.send(Data::Message(message));
+            return;
+        }
         let mut lc = self.lc.write().unwrap();
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
         }
         lc.set_option(k, v);
+    }
+
+    #[cfg(all(feature = "personal", target_os = "android"))]
+    fn refresh_mobile_stream(&self) -> bool {
+        if self.lc.read().unwrap().personal_stream_settings.is_some() {
+            self.send(Data::RefreshPersonalStream);
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -900,6 +979,32 @@ impl<T: InvokeUiSession> Session<T> {
         shift: bool,
         command: bool,
     ) {
+        #[cfg(all(target_os = "android", feature = "personal"))]
+        if let Some(hid) = name.strip_prefix("hid:") {
+            if !press
+                && self.peer_platform() == crate::PLATFORM_WINDOWS
+                && self.is_keyboard_mode_supported("map".to_owned())
+            {
+                let (hid, caps_lock) = match hid.strip_suffix(":caps") {
+                    Some(code) => (code, true),
+                    None => (hid, false),
+                };
+                let event = hid
+                    .parse::<u16>()
+                    .ok()
+                    .and_then(|code| keyboard::personal_windows_scan_key(code, down, caps_lock));
+                if let Some(event) = event {
+                    self.send_key_event(&event);
+                    return;
+                }
+            }
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(5),
+                warn,
+                "Could not send Android on-screen keyboard event: {name}"
+            );
+            return;
+        }
         let chars: Vec<char> = name.chars().collect();
         if chars.len() == 1 {
             let key = Key::_Raw(chars[0] as _);
@@ -1766,6 +1871,10 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_empty_dirs(&self, _res: ReadEmptyDirsResponse) {}
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
+    #[cfg(feature = "personal")]
+    fn handle_personal_event(&self, _value: &str) {
+        hbb_common::log::trace!("Personal session event unsupported by this UI");
+    }
     fn handle_terminal_response(&self, response: TerminalResponse);
 }
 
@@ -1972,17 +2081,26 @@ impl<T: InvokeUiSession> Session<T> {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     let (sender, receiver) = mpsc::unbounded_channel::<Data>();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
+    #[cfg(any(
+        not(any(target_os = "android", target_os = "ios")),
+        all(target_os = "android", feature = "personal")
+    ))]
+    let mut receiver = receiver;
     *handler.sender.write().unwrap() = Some(sender.clone());
     let token = LocalConfig::get_option("access_token");
     let key = crate::get_key(false).await;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(any(
+        not(any(target_os = "android", target_os = "ios")),
+        all(target_os = "android", feature = "personal")
+    ))]
     if handler.is_port_forward() {
         handler.lc.write().unwrap().port_forward_mux = crate::port_forward::mux_enabled();
-        if handler.is_rdp() {
+        #[cfg(not(target_os = "android"))]
+        let is_rdp = handler.is_rdp();
+        #[cfg(target_os = "android")]
+        let is_rdp = false;
+        if is_rdp {
             let port = handler
                 .get_option("rdp_port".to_owned())
                 .parse::<i32>()
@@ -2079,7 +2197,10 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let _ = remote.sync_jobs_status_to_local().await;
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(
+    not(any(target_os = "android", target_os = "ios")),
+    all(target_os = "android", feature = "personal")
+))]
 async fn start_one_port_forward<T: InvokeUiSession>(
     handler: Session<T>,
     port: i32,
@@ -2103,7 +2224,11 @@ async fn start_one_port_forward<T: InvokeUiSession>(
     )
     .await
     {
-        handler.on_error(&format!("Failed to listen on {}: {}", port, err));
+        let message = format!("Failed to listen on {}: {}", port, err);
+        #[cfg(target_os = "android")]
+        handler.msgbox("custom-error", "Error", &message, "");
+        #[cfg(not(target_os = "android"))]
+        handler.on_error(&message);
     }
     log::info!("port forward (:{}) exit", port);
 }

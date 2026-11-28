@@ -1,0 +1,3 @@
+<resources>
+    <string name="boot_waiting_for_capture">被控服务已启动。点此授权录屏。</string>
+</resources>

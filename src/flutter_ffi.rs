@@ -624,6 +624,20 @@ pub fn session_handle_flutter_key_event(
     down_or_up: bool,
 ) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(all(target_os = "android", feature = "personal"))]
+        if session.peer_platform() == crate::PLATFORM_WINDOWS
+            && session.is_keyboard_mode_supported("map".to_owned())
+        {
+            session.handle_flutter_key_event(
+                session_id,
+                "map",
+                &character,
+                usb_hid,
+                lock_modes,
+                down_or_up,
+            );
+            return;
+        }
         let keyboard_mode = session.get_keyboard_mode();
         session.handle_flutter_key_event(
             session_id,
@@ -2768,6 +2782,36 @@ pub fn main_get_common(key: String) -> String {
     if key == "personal-mode" {
         return cfg!(feature = "personal").to_string();
     }
+    #[cfg(windows)]
+    if key == "is-support-personal-virtual-display-driver" {
+        #[cfg(feature = "personal")]
+        return crate::platform::windows::personal_virtual_display_driver::supported().to_string();
+        #[cfg(not(feature = "personal"))]
+        return false.to_string();
+    }
+    #[cfg(all(feature = "personal", windows))]
+    if let Some(install) = match key.as_str() {
+        "personal-virtual-display-driver" => Some(false),
+        "personal-virtual-display-driver:install" => Some(true),
+        _ => None,
+    } {
+        return crate::platform::windows::personal_virtual_display_driver::settings(install);
+    }
+    #[cfg(all(feature = "personal", windows))]
+    if let Some(enabled) = match key.as_str() {
+        "personal-service-autostart" => Some(None),
+        "personal-service-autostart:enable" => Some(Some(true)),
+        "personal-service-autostart:disable" => Some(Some(false)),
+        _ => None,
+    } {
+        return match crate::platform::windows::service_autostart(enabled) {
+            Ok(enabled) => serde_json::json!({ "enabled": enabled }).to_string(),
+            Err(error) => {
+                log::error!("Windows service autostart: {error:#}");
+                serde_json::json!({ "error": error.to_string() }).to_string()
+            }
+        };
+    }
     #[cfg(feature = "personal")]
     if let Some(request) = key.strip_prefix("personal-request:") {
         return match crate::personal::ui_request(request.to_owned()) {
@@ -2844,6 +2888,16 @@ pub fn main_get_common(key: String) -> String {
 }
 
 pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
+    #[cfg(all(feature = "personal", windows))]
+    if key.starts_with("personal-service-autostart:") {
+        return SyncReturn(serde_json::json!({ "error": "Use the asynchronous service autostart interface" }).to_string());
+    }
+    #[cfg(all(feature = "personal", windows))]
+    if key == "personal-virtual-display-driver" || key == "personal-virtual-display-driver:install" {
+        return SyncReturn(serde_json::json!({
+            "status": "unavailable", "error": "请通过异步接口查询或安装虚拟显示驱动"
+        }).to_string());
+    }
     if key.starts_with("personal-request:") {
         return SyncReturn(serde_json::json!({ "error": "Use the asynchronous personal request interface" }).to_string());
     }

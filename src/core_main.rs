@@ -235,6 +235,15 @@ pub fn core_main() -> Option<CoreMainAction> {
         #[cfg(windows)]
         {
             use crate::platform;
+            #[cfg(feature = "personal")]
+            if args[0] == platform::windows::personal_virtual_display_driver::INSTALL_ARG {
+                let code = if args.len() == 1 {
+                    platform::windows::personal_virtual_display_driver::install_command()
+                } else {
+                    87
+                };
+                std::process::exit(code);
+            }
             if args[0] == "--uninstall" {
                 if let Err(err) = platform::uninstall_me(true) {
                     log::error!("Failed to uninstall: {}", err);
@@ -304,11 +313,11 @@ pub fn core_main() -> Option<CoreMainAction> {
                     .ok();
                 return None;
             } else if args[0] == "--uninstall-cert" {
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "personal")))]
                 hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
                 return None;
             } else if args[0] == "--install-idd" {
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "personal")))]
                 if crate::virtual_display_manager::is_virtual_display_supported() {
                     hbb_common::allow_err!(
                         crate::virtual_display_manager::rustdesk_idd::install_update_driver()
@@ -323,7 +332,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                 );
                 return None;
             } else if args[0] == "--uninstall-amyuni-idd" {
-                #[cfg(windows)]
+                #[cfg(all(windows, not(feature = "personal")))]
                 hbb_common::allow_err!(
                     crate::virtual_display_manager::amyuni_idd::uninstall_driver()
                 );

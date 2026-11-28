@@ -11,6 +11,43 @@ fn abr_session() -> VideoQoS {
     qos
 }
 
+#[cfg(feature = "personal")]
+#[test]
+fn small_relay_budget_applies_on_startup_and_congestion_can_reduce_it_further() {
+    let mut qos = abr_session();
+    let width = 7680;
+    let height = 4320;
+    let relay_limit = 800;
+    qos.set_personal_dimensions("test", width, height);
+    qos.personal_bitrate_limit(1, Some(relay_limit));
+    let base = scrap::codec::base_bitrate(width, height) as f32;
+    let startup = qos.personal_stream_ratio(width, height);
+    let startup_kbps = (startup * base) as u32;
+    assert!(startup_kbps > 0 && startup_kbps <= relay_limit);
+    assert!(startup < BR_MIN_HIGH_RESOLUTION);
+    qos.store_bitrate(startup_kbps);
+
+    for _ in 0..3 {
+        qos.user_network_delay(1, 400);
+    }
+    let reduced = qos.personal_stream_ratio(width, height);
+    assert!(reduced < startup, "{reduced} vs {startup}");
+    assert!(reduced * base >= 1.0);
+    assert_eq!(qos.personal_stream_ratio(width, height), reduced);
+
+    qos.personal_bitrate_limit(1, None);
+    let after_clear = qos.personal_stream_ratio(width, height);
+    assert_eq!(after_clear, reduced);
+    for _ in 0..20 {
+        qos.advance_ms(3000);
+        qos.user_network_delay(1, 10);
+        let target = qos.personal_stream_ratio(width, height);
+        qos.store_bitrate((target * base) as u32);
+        qos.update_display_data("test", 90);
+    }
+    assert!(qos.personal_stream_ratio(width, height) > after_clear);
+}
+
 #[test]
 fn bitrate_reduction_precedes_ordinary_fps_reduction() {
     let mut qos = abr_session();
@@ -25,6 +62,53 @@ fn bitrate_reduction_precedes_ordinary_fps_reduction() {
     assert_eq!(qos.fps(), FPS);
     qos.user_network_delay(1, 400);
     assert!(qos.fps() < FPS);
+}
+
+#[cfg(feature = "personal")]
+#[test]
+fn personal_remote_congestion_trades_quality_before_the_30_fps_target() {
+    for (cap, limit, saver) in [
+        (60, Some(4_000), false),
+        (30, None, false),
+        (24, None, true),
+    ] {
+        let mut qos = abr_session();
+        qos.set_personal_dimensions("test", 1920, 1080);
+        qos.personal_bitrate_limit(1, limit);
+        qos.personal_data_saver(1, saver);
+        qos.user_custom_fps(1, cap);
+        qos.user_image_quality(1, 50 << 8);
+        for _ in 0..20 {
+            qos.user_network_delay(1, 10);
+        }
+        assert_eq!(qos.fps(), cap);
+        let target = qos.personal_stream_ratio(1920, 1080);
+        let floor = cap.min(30);
+        for _ in 0..6 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 610);
+            qos.update_display_data("test", qos.fps() as usize);
+            assert!((floor..=cap).contains(&qos.fps()));
+        }
+        assert!(qos.personal_stream_ratio(1920, 1080) < target);
+        qos.user_delay_response_elapsed(1, 2_500);
+        assert_eq!(qos.fps(), floor);
+        qos.user_delay_response_elapsed(1, 3_500);
+        assert!(qos.fps() < floor);
+        for _ in 0..20 {
+            qos.user_network_delay(1, 10);
+        }
+        assert_eq!(qos.fps(), cap);
+        for second in 1..=30 {
+            qos.advance_ms(1000);
+            qos.user_network_delay(1, 600 + second * 100);
+            qos.update_display_data("test", qos.fps() as usize);
+        }
+        assert!(
+            qos.fps() < floor,
+            "a growing queue must still drain at minimum quality"
+        );
+    }
 }
 
 #[test]

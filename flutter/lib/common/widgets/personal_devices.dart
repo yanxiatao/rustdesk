@@ -3,12 +3,17 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../common.dart';
+import '../../mobile/pages/personal_port_forward_page.dart';
 import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import 'personal_device_fields.dart';
+import 'personal_wake_settings.dart';
+import 'personal_wake_wait.dart';
 
 class PersonalDevices extends StatefulWidget {
-  const PersonalDevices({super.key});
+  const PersonalDevices({super.key, this.switchFrom});
+
+  final String? switchFrom;
 
   @override
   State<PersonalDevices> createState() => _PersonalDevicesState();
@@ -17,10 +22,13 @@ class PersonalDevices extends StatefulWidget {
 class _PersonalDevicesState extends State<PersonalDevices> {
   bool? _paired;
   bool _admin = false;
+  bool _canControl = false;
   bool _busy = false;
   String _localId = '';
   String _search = '';
   String _tag = '';
+  bool _favoritesOnly = false;
+  Set<String> _favorites = {};
   String? _error;
   Timer? _refresh;
   List<Map<String, dynamic>> _devices = [];
@@ -54,16 +62,55 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       final data = await personalRequest({'op': 'devices'});
       final devices =
           (data['reply']['devices'] as List).cast<Map<String, dynamic>>();
+      final favorites = await bind.mainGetFav();
       if (!mounted) return;
       setState(() {
         _devices = devices;
+        _favorites = favorites.toSet();
         _admin = data['roles']['admin'] == true;
+        _canControl = data['roles']['control'] == true;
         _localId = data['id'] as String;
       });
     } catch (error) {
       if (mounted) setState(() => _error = personalErrorMessage(error));
     } finally {
       _busy = false;
+    }
+  }
+
+  bool _canConnect(Map<String, dynamic> device) =>
+      _canControl &&
+      device['id'] != _localId &&
+      (device['roles'] as Map)['host'] == true;
+
+  Future<void> _wakeAndConnect(Map<String, dynamic> device) async {
+    final id = device['id'] as String;
+    final alias = device['alias'] as String;
+    var ready = false;
+    await _perform(() async {
+      await personalRequest({'op': 'wake', 'id': id});
+      if (!mounted) return;
+      ready = await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (context) => PersonalWakeWait(
+              name: alias.isEmpty ? id : alias,
+              isOnline: () async {
+                final data = await personalRequest({'op': 'devices'});
+                return data['roles']['control'] == true &&
+                    (data['reply']['devices'] as List).any((entry) =>
+                        entry['id'] == id &&
+                        entry['roles']['host'] == true &&
+                        entry['online'] == true);
+              },
+            ),
+          ) ==
+          true;
+    });
+    if (ready && mounted && ModalRoute.of(context)?.isCurrent == true) {
+      await connect(context, id);
+    } else if (mounted) {
+      await _load();
     }
   }
 
@@ -85,21 +132,51 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   }
 
   Future<void> _edit(Map<String, dynamic> device) async {
+    final roles = (device['roles'] as Map).cast<String, bool>();
+    var updatedRoles = roles;
     final fields = await showPersonalDeviceFields(context, '编辑设备', [
       ('名称', device['alias']),
       ('标签（逗号分隔）', (device['tags'] as List).join(', ')),
       ('备注', device['note']),
-      (
-        '权限（control、host 或 admin，逗号分隔）',
-        (device['roles'] as Map)
-            .entries
-            .where((entry) => entry.value == true)
-            .map((entry) => entry.key)
-            .join(', ')
-      ),
-    ]);
-    if (fields == null) return;
-    final roles = fields[3].split(',').map((role) => role.trim()).toSet();
+    ],
+        additionalField: FormField<Map<String, bool>>(
+          initialValue: roles,
+          onSaved: (value) => updatedRoles = value!,
+          validator: (value) {
+            if (value?['control'] != true && value?['host'] != true) {
+              return '至少保留主控或被控权限';
+            }
+            if (value?['admin'] == true && value?['control'] != true) {
+              return '管理员需要主控权限';
+            }
+            return null;
+          },
+          builder: (field) {
+            final value = field.value!;
+            return Column(
+              children: [
+                for (final (key, name) in [
+                  ('control', '主控'),
+                  ('host', '被控'),
+                  ('admin', '管理员'),
+                ])
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(name),
+                    value: value[key] == true,
+                    onChanged: (checked) =>
+                        field.didChange({...value, key: checked == true}),
+                  ),
+                if (field.hasError)
+                  Text(field.errorText!,
+                      style: TextStyle(
+                          color: Theme.of(field.context).colorScheme.error)),
+              ],
+            );
+          },
+        ));
+    if (fields == null || !mounted) return;
     final saved = await _perform(() async {
       await personalRequest({
         'op': 'edit',
@@ -111,36 +188,54 @@ class _PersonalDevicesState extends State<PersonalDevices> {
             .where((s) => s.isNotEmpty)
             .toList(),
         'note': fields[2],
-        'roles': {
-          for (final role in ['admin', 'control', 'host'])
-            role: roles.contains(role)
-        },
+        'roles': updatedRoles,
       });
     });
     if (saved) await _load();
   }
 
   Future<void> _wakeConfig(String id) async {
-    final fields = await showPersonalDeviceFields(context, '设置远程唤醒', [
-      ('MAC 地址（留空清除）', ''),
-      ('唤醒设备 ID（留空由路由器发送）', ''),
-    ]);
-    if (fields == null) return;
-    final saved = await _perform(() async {
-      final mac = fields[0].replaceAll(RegExp('[-:]'), '');
-      if (mac.isNotEmpty && !RegExp(r'^[0-9a-fA-F]{12}$').hasMatch(mac)) {
-        throw StateError('请输入 6 字节 MAC 地址');
+    late final PersonalWakeSettings current;
+    late final bool routerAvailable;
+    final loaded = await _perform(() async {
+      final result = await personalRequest({'op': 'get_wake', 'id': id});
+      final reply = result['reply'] as Map<String, dynamic>;
+      if (reply['op'] != 'wake_configuration') {
+        throw StateError('服务端未返回唤醒设置');
       }
+      current = (
+        mac: (reply['mac'] as List?)?.cast<int>(),
+        via: reply['via'] as String?,
+      );
+      routerAvailable = reply['router_available'] == true;
+    });
+    if (!loaded || !mounted) return;
+    final senders = <PersonalWakeSender>[
+      for (final device in _devices)
+        if (device['id'] != id &&
+            device['platform'] == 'Windows' &&
+            (device['roles'] as Map)['host'] == true)
+          (
+            id: device['id'] as String,
+            name: (device['alias'] as String).isEmpty
+                ? device['id'] as String
+                : device['alias'] as String,
+            online: device['online'] == true,
+          ),
+    ];
+    final settings = await showPersonalWakeSettings(
+      context,
+      current: current,
+      routerAvailable: routerAvailable,
+      senders: senders,
+    );
+    if (settings == null || !mounted) return;
+    final saved = await _perform(() async {
       await personalRequest({
         'op': 'set_wake',
         'id': id,
-        'via': fields[1].isEmpty ? null : fields[1],
-        'mac': mac.isEmpty
-            ? null
-            : [
-                for (var index = 0; index < 12; index += 2)
-                  int.parse(mac.substring(index, index + 2), radix: 16),
-              ],
+        'via': settings.via,
+        'mac': settings.mac,
       });
     });
     if (saved) await _load();
@@ -167,6 +262,13 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   Future<void> _action(String action, Map<String, dynamic> device) async {
     final id = device['id'] as String;
     switch (action) {
+      case 'favorite':
+        await _perform(() async {
+          final favorites = (await bind.mainGetFav()).toSet();
+          if (!favorites.remove(id)) favorites.add(id);
+          await bind.mainStoreFav(favs: favorites.toList());
+          if (mounted) setState(() => _favorites = favorites);
+        });
       case 'edit':
         await _edit(device);
       case 'revoke':
@@ -184,24 +286,41 @@ class _PersonalDevicesState extends State<PersonalDevices> {
           await personalRequest({'op': 'wake', 'id': id});
           if (mounted) {
             ScaffoldMessenger.of(context)
-                .showSnackBar(const SnackBar(content: Text('唤醒包已发送，等待设备上线')));
+                .showSnackBar(const SnackBar(content: Text('唤醒包已发送')));
           }
         });
+      case 'tunnel' when isAndroid:
+        await Navigator.of(context).push<void>(MaterialPageRoute(
+          builder: (context) => PersonalPortForwardPage(id: id),
+        ));
       case 'bitrate':
-        const key = 'personal-bitrate-mbps';
-        final value = bind.mainGetPeerOptionSync(id: id, key: key);
-        final fields = await showPersonalDeviceFields(context, '设置下次会话的画质', [
-          ('码率上限（1–500 Mb/s，留空为自动）', value),
-        ]);
-        if (fields == null) return;
+        const bitrateKey = 'personal-bitrate-mbps';
+        const fpsKey = 'custom-fps';
+        final fps = bind.mainGetPeerOptionSync(id: id, key: fpsKey);
+        final settings = await showPersonalVideoSettings(
+          context,
+          title: '设置下次会话的画质',
+          fps: fps,
+          bitrate: bind.mainGetPeerOptionSync(id: id, key: bitrateKey),
+          dataSaver: bind.mainGetPeerOptionSync(id: id, key: personalDataSaverOption),
+          automaticDataSaver: isAndroid,
+        );
+        if (settings == null) return;
         await _perform(() async {
-          final input = fields.single;
-          final limit = int.tryParse(input);
-          if (input.isNotEmpty && (limit == null || limit < 1 || limit > 500)) {
-            throw StateError('请输入 1 到 500 之间的整数');
+          final changedFps = settings.changedFps;
+          if (changedFps != null && !bind.mainSetPeerOptionSync(
+              id: id, key: fpsKey, value: changedFps.toString())) {
+            throw StateError('无法保存设备帧率');
           }
-          if (!bind.mainSetPeerOptionSync(id: id, key: key, value: input)) {
+          if (!bind.mainSetPeerOptionSync(
+              id: id, key: bitrateKey, value: settings.bitrate)) {
             throw StateError('无法保存设备码率');
+          }
+          if (!bind.mainSetPeerOptionSync(
+              id: id,
+              key: personalDataSaverOption,
+              value: settings.dataSaver)) {
+            throw StateError('无法保存设备省流设置');
           }
         });
       default:
@@ -224,18 +343,32 @@ class _PersonalDevicesState extends State<PersonalDevices> {
         ),
       );
     }
-    final tags = _devices
+    final picker = widget.switchFrom != null;
+    final candidates = picker
+        ? _devices
+            .where((device) =>
+                _canConnect(device) &&
+                device['id'] != widget.switchFrom &&
+                device['online'] == true)
+            .toList()
+        : _devices;
+    final tags = candidates
         .expand((device) => (device['tags'] as List).cast<String>())
         .toSet()
         .toList()
       ..sort();
-    final devices = _devices.where((device) {
+    final matching = candidates.where((device) {
       final text =
           '${device['id']} ${device['alias']} ${device['note']} ${device['tags']}'
               .toLowerCase();
       return text.contains(_search) &&
           (_tag.isEmpty || (device['tags'] as List).contains(_tag));
     }).toList();
+    final devices = [
+      ...matching.where((device) => _favorites.contains(device['id'])),
+      if (!_favoritesOnly)
+        ...matching.where((device) => !_favorites.contains(device['id'])),
+    ];
     return Padding(
       padding: const EdgeInsets.all(12),
       child: Column(
@@ -250,10 +383,17 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                     prefixIcon: Icon(Icons.search), hintText: '搜索设备'),
               )),
               IconButton(
+                isSelected: _favoritesOnly,
+                onPressed: () => setState(() => _favoritesOnly = !_favoritesOnly),
+                icon: const Icon(Icons.star_outline),
+                selectedIcon: const Icon(Icons.star),
+                tooltip: _favoritesOnly ? '查看全部设备' : '只看收藏设备',
+              ),
+              IconButton(
                   onPressed: _busy ? null : _load,
                   icon: const Icon(Icons.refresh),
                   tooltip: '刷新'),
-              if (isWindows)
+              if (!picker && isWindows)
                 PopupMenuButton<String>(
                   onSelected: (_) async {
                     const key = 'personal-mute-on-session';
@@ -287,6 +427,13 @@ class _PersonalDevicesState extends State<PersonalDevices> {
             ),
           if (_error != null) SelectableText(_error!),
           if (_busy) const LinearProgressIndicator(),
+          if ((_favoritesOnly || picker) && devices.isEmpty && !_busy)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Text(_favoritesOnly
+                  ? '没有符合筛选条件的收藏设备'
+                  : '没有可切换的在线设备'),
+            ),
           Expanded(
             child: ListView.builder(
               itemCount: devices.length,
@@ -297,12 +444,21 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                 final online = device['online'] == true;
                 final lastSeen = device['last_seen'] as int?;
                 final local = id == _localId;
+                final favorite = _favorites.contains(id);
+                final canConnect = _canConnect(device);
+                final canWake =
+                    canConnect && !online && device['wake_configured'] == true;
+                final details = [
+                  (device['tags'] as List).join('、'),
+                  device['note'] as String,
+                ].where((value) => value.isNotEmpty).join(' · ');
                 final label = online
                     ? '在线'
                     : lastSeen == null
                         ? '离线'
                         : '离线 · ${DateTime.fromMillisecondsSinceEpoch(lastSeen * 1000).toLocal().toString().substring(0, 16)}';
                 return ListTile(
+                  key: ValueKey(id),
                   leading: Icon(
                       device['platform'] == 'Android'
                           ? Icons.phone_android
@@ -310,19 +466,47 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                       color: online
                           ? Theme.of(context).colorScheme.primary
                           : null),
-                  title: Text(alias.isEmpty ? id : alias),
-                  subtitle: Text('$id · $label${local ? ' · 本机' : ''}'),
-                  onTap: !local && online
-                      ? () => _action('desktop', device)
-                      : null,
-                  trailing: PopupMenuButton<String>(
+                  title: Row(children: [
+                    Flexible(child: Text(alias.isEmpty ? id : alias)),
+                    if (favorite)
+                      const Padding(
+                        padding: EdgeInsetsDirectional.only(start: 5),
+                        child: Icon(Icons.star, size: 16, semanticLabel: '已收藏'),
+                      ),
+                  ]),
+                  subtitle: Text(
+                    [
+                      '$id · $label${local ? ' · 本机' : ''}${canWake ? ' · 点按唤醒并连接' : ''}',
+                      if (!picker && details.isNotEmpty) details,
+                    ].join('\n'),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: !canConnect
+                      ? null
+                      : online
+                          ? () {
+                              if (picker) {
+                                Navigator.of(context).pop(id);
+                              } else {
+                                _action('desktop', device);
+                              }
+                            }
+                          : canWake
+                              ? () => _wakeAndConnect(device)
+                              : null,
+                  trailing: picker ? null : PopupMenuButton<String>(
                     enabled: !_busy,
                     onSelected: (value) => _action(value, device),
                     itemBuilder: (_) => [
                       if (!local)
+                        PopupMenuItem(
+                            value: 'favorite',
+                            child: Text(favorite ? '取消收藏' : '收藏设备')),
+                      if (!local)
                         const PopupMenuItem(
                             value: 'bitrate', child: Text('画质设置')),
-                      if (!local && online) ...[
+                      if (canConnect && online) ...[
                         const PopupMenuItem(
                             value: 'files', child: Text('文件传输')),
                         if (device['platform'] == 'Windows')
@@ -331,11 +515,12 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                         if (isAndroid && device['platform'] == 'Windows')
                           const PopupMenuItem(
                               value: 'extension', child: Text('用作无线副屏')),
-                        if (isDesktop && device['platform'] == 'Windows')
+                        if ((isDesktop || isAndroid) &&
+                            device['platform'] == 'Windows')
                           const PopupMenuItem(
                               value: 'tunnel', child: Text('端口映射')),
                       ],
-                      if (!online && device['wake_configured'] == true)
+                      if (canWake)
                         const PopupMenuItem(value: 'wake', child: Text('唤醒')),
                       if (_admin) ...[
                         const PopupMenuItem(value: 'edit', child: Text('编辑')),

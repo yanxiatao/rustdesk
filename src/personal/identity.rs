@@ -170,6 +170,7 @@ mod tests {
             kind: SessionKind::Desktop,
             side,
             relay_bitrate_kbps: Some(6400),
+            trickle_ice: false,
         };
         let mut host_grant = grant(RelaySide::Host, controller_pk.0);
         let controller_grant = grant(RelaySide::Controller, host_pk.0);

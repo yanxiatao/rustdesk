@@ -720,6 +720,20 @@ impl InvokeUiSession for FlutterHandler {
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
+                #[cfg(feature = "personal")]
+                (
+                    "video_bitrate_kbps",
+                    &status.video_bitrate_kbps.map_or(NULL, |it| it.to_string()),
+                ),
+                #[cfg(feature = "personal")]
+                (
+                    "received_fps",
+                    &status.received_fps.map_or(NULL, |fps| serde_json::json!(fps).to_string()),
+                ),
+                #[cfg(feature = "personal")]
+                ("requested_fps", &status.requested_fps.map_or(NULL, |fps| fps.to_string())),
+                #[cfg(all(target_os = "android", feature = "personal"))]
+                ("personal_stream_policy", &status.personal_stream_policy.map_or(NULL, str::to_owned)),
                 (
                     "fps",
                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),
@@ -1143,6 +1157,11 @@ impl InvokeUiSession for FlutterHandler {
         }
     }
 
+    #[cfg(feature = "personal")]
+    fn handle_personal_event(&self, value: &str) {
+        self.push_event("personal_session", &[("json", value)], &[]);
+    }
+
     fn handle_terminal_response(&self, response: TerminalResponse) {
         use base::message_proto::terminal_response::Union;
 
@@ -1420,6 +1439,10 @@ pub fn session_start_(
     }
 
     if let Some(session) = sessions::get_session_by_session_id(session_id) {
+        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+        if is_connected && session.is_default() {
+            crate::client::android_surface::replay_textures(&session, session_id);
+        }
         let is_first_ui_session = session.session_handlers.read().unwrap().len() == 1;
         if !is_connected && is_first_ui_session {
             log::info!(

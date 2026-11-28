@@ -50,6 +50,8 @@ class TerminalModel with ChangeNotifier {
   late final Terminal terminal;
   late final TerminalController terminalController;
 
+  Future<void>? _openDispatch;
+  bool _closing = false;
   bool _terminalOpened = false;
   bool get terminalOpened => _terminalOpened;
 
@@ -87,6 +89,7 @@ class TerminalModel with ChangeNotifier {
   /// Called when the terminal session ends (shell exits).
   /// The listener (typically TerminalPage) can use this to auto-close the tab/page.
   VoidCallback? onClosed;
+  ValueChanged<List<int>>? onPersistentSessions;
 
   ValueChanged<String>? onClipboardWriteBlocked;
   ValueChanged<String>? onClipboardWriteSucceeded;
@@ -228,7 +231,7 @@ class TerminalModel with ChangeNotifier {
   }
 
   Future<void> openTerminal({bool force = false}) async {
-    if (_terminalOpened && !force) return;
+    if (_disposed || _closing || (_terminalOpened && !force)) return;
     // Request the remote side to open a terminal with default shell
     // The remote side will decide which shell to use based on its OS
 
@@ -245,15 +248,18 @@ class TerminalModel with ChangeNotifier {
 
     debugPrint(
         '[TerminalModel] Opening terminal $terminalId, sessionId: ${parent.sessionId}, size: ${cols}x$rows');
+    Future<void> sendOpen() => bind.sessionOpenTerminal(
+          sessionId: parent.sessionId,
+          terminalId: terminalId,
+          rows: rows,
+          cols: cols,
+        );
+    final previous = _openDispatch;
+    Future<void>? dispatch;
     try {
-      await bind
-          .sessionOpenTerminal(
-        sessionId: parent.sessionId,
-        terminalId: terminalId,
-        rows: rows,
-        cols: cols,
-      )
-          .timeout(
+      dispatch = previous == null ? sendOpen() : previous.then((_) => sendOpen());
+      _openDispatch = dispatch;
+      await dispatch.timeout(
         const Duration(seconds: 5),
         onTimeout: () {
           throw TimeoutException(
@@ -263,8 +269,10 @@ class TerminalModel with ChangeNotifier {
       debugPrint('[TerminalModel] sessionOpenTerminal called successfully');
     } catch (e) {
       debugPrint('[TerminalModel] Error calling sessionOpenTerminal: $e');
-      // Optionally show error to user
-      if (e is TimeoutException) {
+      if (e is! TimeoutException && identical(_openDispatch, dispatch)) {
+        _openDispatch = null;
+      }
+      if (e is TimeoutException && !_closing && !_disposed) {
         _writeToTerminal('Failed to open terminal: Connection timeout\r\n');
       }
     }
@@ -287,8 +295,12 @@ class TerminalModel with ChangeNotifier {
   }
 
   Future<void> closeTerminal() async {
-    if (_terminalOpened) {
+    _closing = true;
+    final opening = _openDispatch;
+    if (_terminalOpened || opening != null) {
       try {
+        // Wait for the bridge to queue Open before queuing Close on the same connection.
+        await opening?.timeout(const Duration(seconds: 5));
         await bind
             .sessionCloseTerminal(
           sessionId: parent.sessionId,
@@ -304,10 +316,12 @@ class TerminalModel with ChangeNotifier {
         debugPrint('[TerminalModel] sessionCloseTerminal called successfully');
       } catch (e) {
         debugPrint('[TerminalModel] Error calling sessionCloseTerminal: $e');
-        // Continue with cleanup even if close fails
+        _closing = false;
+        rethrow;
       }
+      _openDispatch = null;
       _terminalOpened = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -415,6 +429,7 @@ class TerminalModel with ChangeNotifier {
   }
 
   void _handleTerminalOpened(Map<String, dynamic> evt) {
+    if (_closing || _disposed) return;
     final bool success = getSuccessFromEvt(evt);
     final String message = evt['message']?.toString() ?? '';
     final String? serviceId = evt['service_id']?.toString();
@@ -454,6 +469,7 @@ class TerminalModel with ChangeNotifier {
               .whereType<int>()
               .where((id) => !parent.terminalModels.containsKey(id))
               .toList();
+      onPersistentSessions?.call(persistentSessions);
       if (kWindowId != null && persistentSessions.isNotEmpty) {
         DesktopMultiWindow.invokeMethod(
             kWindowId!,

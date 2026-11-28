@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
+import 'personal_device_fields.dart';
 
 const _option = 'personal-office-shortcuts';
 const _defaults = [
@@ -44,71 +45,46 @@ List<String>? _parse(String value) {
   return pieces;
 }
 
-Future<void> showPersonalOfficeShortcuts(
-    BuildContext context, String id, FFI ffi) async {
+List<String> loadPersonalOfficeShortcuts(String id) {
   final saved = bind.mainGetPeerFlutterOptionSync(id: id, k: _option);
-  final shortcuts = saved.isEmpty ? _defaults : saved.split(',');
-  final picked = await showDialog<String>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: const Text('办公快捷键'),
-      content: Wrap(
-        spacing: 6,
-        runSpacing: 4,
-        children: [
-          for (final shortcut in shortcuts)
-            ActionChip(
-                label: Text(shortcut),
-                onPressed: () => Navigator.pop(context, shortcut)),
-        ],
-      ),
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context, 'edit'),
-            child: const Text('编辑快捷键')),
-      ],
-    ),
-  );
-  if (!context.mounted || picked == null) return;
-  if (picked == 'edit') {
-    final editor = TextEditingController(text: shortcuts.join(', '));
-    try {
-      final accepted = await showDialog<bool>(
-        context: context,
-        builder: (context) => StatefulBuilder(
-          builder: (context, setState) => AlertDialog(
-            title: const Text('编辑此设备的快捷键'),
-            content: TextField(
-              controller: editor,
-              onChanged: (_) => setState(() {}),
-              decoration: const InputDecoration(hintText: 'Ctrl+S, Alt+Tab'),
-            ),
-            actions: [
-              TextButton(
-                onPressed: editor.text.trim().isEmpty ||
-                        editor.text.split(',').length <= 16 &&
-                            editor.text
-                                .split(',')
-                                .every((value) => _parse(value) != null)
-                    ? () => Navigator.pop(context, true)
-                    : null,
-                child: const Text('保存'),
-              ),
-            ],
-          ),
-        ),
-      );
-      if (accepted == true) {
-        bind.mainSetPeerFlutterOptionSync(
-            id: id, k: _option, v: editor.text.trim());
+  return saved.isEmpty
+      ? _defaults
+      : saved.split(',').map((s) => s.trim()).toList();
+}
+
+Future<List<String>?> editPersonalOfficeShortcuts(
+    BuildContext context, String id, List<String> shortcuts) async {
+  final values = await showPersonalDeviceFields(
+    context,
+    '编辑此设备的快捷键',
+    [('按键组合，用逗号分隔', shortcuts.join(', '))],
+    validateField: (_, value) {
+      if (value.isEmpty) return null;
+      final items = value.split(',');
+      if (items.length > 16) return '最多设置 16 个快捷键';
+      if (items.any((item) => _parse(item) == null)) {
+        return '请输入有效组合，例如 Ctrl+S 或 Alt+Tab';
       }
-    } finally {
-      editor.dispose();
-    }
+      return null;
+    },
+  );
+  if (values == null || !context.mounted) return null;
+  final value = values.single;
+  bind.mainSetPeerFlutterOptionSync(id: id, k: _option, v: value);
+  return loadPersonalOfficeShortcuts(id);
+}
+
+Future<void> sendPersonalOfficeShortcut(
+    String id, String shortcut, FFI ffi) async {
+  if (ffi.closed ||
+      ffi.id != id ||
+      !ffi.ffiModel.keyboard ||
+      ffi.ffiModel.viewOnly) return;
+  final pieces = _parse(shortcut);
+  if (pieces == null) {
+    debugPrint('Invalid stored office shortcut: $shortcut');
     return;
   }
-  final pieces = _parse(picked);
-  if (pieces == null || !ffi.ffiModel.keyboard || ffi.ffiModel.viewOnly) return;
   final key = pieces.last;
   final name = {
         'tab': 'Tab',
@@ -135,4 +111,56 @@ Future<void> showPersonalOfficeShortcuts(
     shift: pieces.contains('shift'),
     command: pieces.contains('win'),
   );
+}
+
+class PersonalOfficeShortcutBar extends StatelessWidget {
+  const PersonalOfficeShortcutBar({
+    super.key,
+    required this.shortcuts,
+    required this.onPressed,
+    required this.onEdit,
+    required this.onClose,
+  });
+
+  final List<String> shortcuts;
+  final ValueChanged<String> onPressed;
+  final VoidCallback onEdit;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: Theme.of(context).colorScheme.surfaceContainer,
+        child: Row(
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  children: [
+                    for (final shortcut in shortcuts)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ActionChip(
+                          label: Text(shortcut),
+                          onPressed: () => onPressed(shortcut),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: '编辑办公快捷键',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: onEdit,
+            ),
+            IconButton(
+              tooltip: '收起办公快捷键',
+              icon: const Icon(Icons.close),
+              onPressed: onClose,
+            ),
+          ],
+        ),
+      );
 }

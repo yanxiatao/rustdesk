@@ -6,6 +6,14 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct QualityStatus {
     pub speed: Option<String>,
+    #[cfg(feature = "personal")]
+    pub video_bitrate_kbps: Option<u64>,
+    #[cfg(feature = "personal")]
+    pub received_fps: Option<HashMap<usize, i32>>,
+    #[cfg(feature = "personal")]
+    pub requested_fps: Option<usize>,
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    pub personal_stream_policy: Option<&'static str>,
     pub fps: HashMap<usize, i32>,
     pub delay: Option<i32>,
     pub target_bitrate: Option<i32>,

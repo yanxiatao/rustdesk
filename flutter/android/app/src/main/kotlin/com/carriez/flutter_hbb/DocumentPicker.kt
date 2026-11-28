@@ -12,6 +12,7 @@ internal class DocumentPicker(private val activity: Activity) {
     private var pending: Pair<MethodChannel.Result, Boolean>? = null
     private var pendingLogFolder: MethodChannel.Result? = null
     private val storage = (activity.application as MainApplication).documentStorage
+    private val viewer = DocumentViewer(activity, storage)
 
     fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
@@ -23,6 +24,14 @@ internal class DocumentPicker(private val activity: Activity) {
                 result.success((activity.getExternalFilesDir(null) ?: activity.filesDir).path)
             }
             "document_folder" -> pick(result, call.argument<Boolean>("share") == true)
+            "document_view" -> {
+                val path = call.argument<String>("path")
+                if (path.isNullOrEmpty()) {
+                    result.error("document_view_failed", "No document selected", null)
+                } else {
+                    viewer.open(path, result)
+                }
+            }
             else -> return false
         }
         return true

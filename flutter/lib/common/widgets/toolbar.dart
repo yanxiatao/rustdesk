@@ -10,6 +10,9 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/personal_model.dart';
+import 'personal_device_fields.dart';
+import 'personal_display_settings.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -444,7 +447,8 @@ void showWaylandKeyboardInputWarningDialog(
   unawaited(dialogFuture.whenComplete(() => dialogClosed = true));
 }
 
-List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
+List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
+    {VoidCallback? onPersonalDisplaySettings}) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final perms = ffiModel.permissions;
@@ -464,6 +468,11 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
 
   List<TTextMenu> v = [];
+  if (personalMode && isDefaultConn && perms['keyboard'] != false &&
+      pi.platformAdditions['personal_session'] == true && !ffi.ffiModel.viewOnly) {
+    v.add(TTextMenu(child: const Text('超级屏'),
+        onPressed: onPersonalDisplaySettings ?? () => showPersonalDisplaySettings(context, ffi)));
+  }
   // elevation
   if (isDefaultConn &&
       perms['keyboard'] != false &&
@@ -866,6 +875,10 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       value: kRemoteImageQualityCustom,
       groupValue: groupValue,
       onChanged: (value) {
+        if (personalMode) {
+          unawaited(personalSessionQualityDialog(context, ffi));
+          return;
+        }
         onChanged(value);
         customImageQualityDialog(ffi.sessionId, id, ffi);
       },
@@ -1052,6 +1065,20 @@ Future<List<TToggleMenu>> toolbarCursor(
       ownedActionIds: _kToolbarCursorActionIds);
 }
 
+TToggleMenu toolbarQualityMonitorToggle(FFI ffi, Widget child) {
+  final sessionId = ffi.sessionId;
+  const option = 'show-quality-monitor';
+  return TToggleMenu(
+      value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
+      actionId: kShortcutActionToggleQualityMonitor,
+      onChanged: (value) async {
+        if (value == null) return;
+        await bind.sessionToggleOption(sessionId: sessionId, value: option);
+        ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+      },
+      child: child);
+}
+
 Future<List<TToggleMenu>> toolbarDisplayToggle(
     BuildContext context, String id, FFI ffi) async {
   List<TToggleMenu> v = [];
@@ -1061,17 +1088,26 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
 
-  // show quality monitor
-  final option = 'show-quality-monitor';
-  v.add(TToggleMenu(
-      value: bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option),
-      actionId: kShortcutActionToggleQualityMonitor,
-      onChanged: (value) async {
-        if (value == null) return;
-        await bind.sessionToggleOption(sessionId: sessionId, value: option);
-        ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+  v.add(toolbarQualityMonitorToggle(
+      ffi, Text(translate('Show quality monitor'))));
+  if (personalMode &&
+      !isAndroid &&
+      isDefaultConn &&
+      pi.platformAdditions['personal_max_fps'] is int) {
+    final saveData = await bind.sessionGetPeerOption(
+        sessionId: sessionId, name: personalDataSaverOption);
+    v.add(TToggleMenu(
+      child: const Text('节省流量'),
+      value: saveData == 'Y',
+      onChanged: (value) {
+        if (value == null || ffi.closed) return;
+        bind.sessionPeerOption(
+            sessionId: sessionId,
+            name: personalDataSaverOption,
+            value: value ? 'Y' : '');
       },
-      child: Text(translate('Show quality monitor'))));
+    ));
+  }
   // mute
   if (isDefaultConn && perms['audio'] != false) {
     final option = 'disable-audio';

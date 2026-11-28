@@ -18,6 +18,7 @@ import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import '../../utils/image.dart';
 
@@ -170,6 +171,21 @@ class _ViewCameraPageState extends State<ViewCameraPage>
     });
   }
 
+  Future<void> _editPersonalQuality() async {
+    final activeSession = sessionId;
+    try {
+      await gFFI.invokeMethod('enable_soft_keyboard', true);
+      if (mounted && sessionId == activeSession) {
+        await personalSessionQualityDialog(context, gFFI);
+      }
+    } finally {
+      if (mounted && sessionId == activeSession) {
+        _disableAndroidSoftKeyboard();
+        _physicalFocusNode.requestFocus();
+      }
+    }
+  }
+
   // to-do: It should be better to use transparent color instead of the bgColor.
   // But for now, the transparent color will cause the canvas to be white.
   // I'm sure that the white color is caused by the Overlay widget in BlockableOverlay.
@@ -316,7 +332,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                       icon: Icon(Icons.tv),
                       onPressed: () {
                         setState(() => _showEdit = false);
-                        showOptions(context, widget.id, gFFI.dialogManager);
+                        showOptions(context, widget.id, gFFI.dialogManager,
+                            onEditPersonalQuality: _editPersonalQuality);
                       },
                     )
                   ] +
@@ -578,7 +595,8 @@ class ImagePaint extends StatelessWidget {
 }
 
 void showOptions(
-    BuildContext context, String id, OverlayDialogManager dialogManager) async {
+    BuildContext context, String id, OverlayDialogManager dialogManager,
+    {required VoidCallback onEditPersonalQuality}) async {
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -637,7 +655,7 @@ void showOptions(
   List<TToggleMenu> displayToggles =
       await toolbarDisplayToggle(context, id, gFFI);
 
-  dialogManager.show((setState, close, context) {
+  dialogManager.show<VoidCallback>((setState, close, context) {
     var viewStyle =
         (viewStyleRadios.isNotEmpty ? viewStyleRadios[0].groupValue : '').obs;
     var imageQuality =
@@ -664,6 +682,10 @@ void showOptions(
             imageQuality.value,
             e.onChanged != null
                 ? (v) {
+                    if (v == kRemoteImageQualityCustom && isAndroid && personalMode) {
+                      close(onEditPersonalQuality);
+                      return;
+                    }
                     e.onChanged?.call(v);
                     if (v != null) imageQuality.value = v;
                   }
@@ -713,8 +735,9 @@ void showOptions(
           mainAxisSize: MainAxisSize.min,
           children: displays + radios + popupDialogMenus + toggles),
     );
-  }, clickMaskDismiss: true, backDismiss: true).then((value) {
+  }, clickMaskDismiss: true, backDismiss: true).then((openDialog) {
     _disableAndroidSoftKeyboard();
+    openDialog?.call();
   });
 }
 

@@ -75,13 +75,64 @@ class MainActivity : FlutterActivity() {
 
     private var pendingPicker: PendingPicker? = null
     private val documentPicker by lazy { DocumentPicker(this) }
+    private var personalRemote: PersonalRemote? = null
+    private var personalMicrophone: PersonalMicrophone? = null
+    private var personalVideo: PersonalVideo? = null
+    private var personalDisplaySession = false
+    private var personalWindowResumed = false
+    private var personalRequestedFps = 0
+    private var savedDisplayPreference: Pair<Int, Float>? = null
+
+    internal fun setPersonalDisplaySession(active: Boolean, requestedFps: Int) {
+        personalDisplaySession = active
+        setPersonalRequestedFps(requestedFps)
+    }
+
+    internal fun setPersonalRequestedFps(requestedFps: Int) {
+        personalRequestedFps = requestedFps
+        updatePersonalWindowRefresh()
+    }
+
+    private fun updatePersonalWindowRefresh() {
+        if (Build.VERSION.SDK_INT < 23) return
+        val attributes = window.attributes
+        val fullScreenSession = personalDisplaySession && personalWindowResumed &&
+            !(Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode)
+        if (!fullScreenSession || personalRequestedFps <= 60) {
+            val (modeId, rate) = savedDisplayPreference ?: return
+            attributes.preferredDisplayModeId = modeId
+            attributes.preferredRefreshRate = rate
+            window.attributes = attributes
+            savedDisplayPreference = null
+            return
+        }
+        val display = window.decorView.display ?: return
+        val current = display.mode
+        val modes = display.supportedModes
+            .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        val modeIndex = personalDisplayRefreshMode(modes.map { it.refreshRate }, personalRequestedFps) ?: return
+        val preferred = modes[modeIndex]
+        if (attributes.preferredDisplayModeId == preferred.modeId) return
+        if (savedDisplayPreference == null) {
+            savedDisplayPreference = attributes.preferredDisplayModeId to attributes.preferredRefreshRate
+        }
+        attributes.preferredDisplayModeId = preferred.modeId
+        attributes.preferredRefreshRate = 0f
+        window.attributes = attributes
+        Log.d(logTag, "Requested ${preferred.refreshRate} Hz for the personal session window")
+    }
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) {
+        if (resources.getBoolean(R.bool.personal_build)) {
+            personalRemote = PersonalRemote(this, flutterEngine.dartExecutor.binaryMessenger)
+            personalMicrophone = PersonalMicrophone(this, flutterEngine.dartExecutor.binaryMessenger)
+            personalVideo = PersonalVideo(flutterEngine.renderer).also { FFI.setPersonalVideo(it, true) }
+        }
+        if (MainService.isReady || MainService.isBootHostRunning) {
             Intent(activity, MainService::class.java).also {
                 bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
             }
@@ -102,6 +153,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        personalWindowResumed = true
+        updatePersonalWindowRefresh()
+        personalRemote?.resumed()
+        personalMicrophone?.resumed()
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -112,6 +167,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (personalRemote?.key(event) == true) return true
         if (event.action == KeyEvent.ACTION_DOWN &&
             KeyEvent.isModifierKey(event.keyCode) && currentFocus == null) {
             // Android can drop modifier-first input when the native view has no focus.
@@ -254,6 +310,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        personalRemote?.dispose()
+        personalMicrophone?.dispose()
+        personalVideo?.dispose()
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
@@ -348,6 +407,12 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "check_service" -> {
+                    if (resources.getBoolean(R.bool.personal_build)) {
+                        Companion.flutterMethodChannel?.invokeMethod(
+                            "on_state_changed",
+                            mapOf("name" to "boot_host", "value" to MainService.isBootHostRunning.toString())
+                        )
+                    }
                     Companion.flutterMethodChannel?.invokeMethod(
                         "on_state_changed",
                         mapOf("name" to "input", "value" to InputService.isOpen.toString())
@@ -1024,10 +1089,36 @@ class MainActivity : FlutterActivity() {
 
     override fun onStop() {
         super.onStop()
+        personalRemote?.stopped()
         val disableFloatingWindow = FFI.getLocalOption("disable-floating-window") == "Y"
         if (!disableFloatingWindow && MainService.isReady) {
             startService(Intent(this, FloatingWindowService::class.java))
         }
+    }
+
+    override fun onPause() {
+        personalWindowResumed = false
+        updatePersonalWindowRefresh()
+        personalRemote?.suspendInput()
+        personalMicrophone?.paused()
+        super.onPause()
+    }
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (personalRemote?.motion(event) == true) return true
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun onUserLeaveHint() {
+        personalRemote?.userLeave()
+        super.onUserLeaveHint()
+    }
+
+    override fun onPictureInPictureModeChanged(enabled: Boolean, configuration: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(enabled, configuration)
+        updatePersonalWindowRefresh()
+        personalRemote?.pipChanged(enabled)
+        if (enabled) personalMicrophone?.suspendCapture()
     }
 
     override fun onStart() {

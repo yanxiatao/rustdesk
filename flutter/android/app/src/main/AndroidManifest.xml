@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
@@ -30,8 +31,18 @@
         android:name=".MainApplication"
         android:icon="@mipmap/ic_launcher"
         android:label="RustDesk"
-        android:roundIcon="@mipmap/ic_launcher"
+        android:roundIcon="${launcherRoundIcon}"
         android:supportsRtl="true">
+
+        <provider
+            android:name=".OfficeFileProvider"
+            android:authorities="${applicationId}.officefiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/office_file_paths" />
+        </provider>
 
         <receiver
             android:name=".BootReceiver"
@@ -62,6 +73,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:supportsPictureInPicture="@bool/personal_build"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode|navigation"
             android:exported="true"
             android:hardwareAccelerated="true"

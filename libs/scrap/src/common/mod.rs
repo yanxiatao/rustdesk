@@ -144,6 +144,11 @@ pub trait TraitCapturer {
 
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool);
+
+    #[cfg(all(windows, feature = "vram", feature = "wgc"))]
+    fn try_use_wgc(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

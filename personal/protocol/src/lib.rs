@@ -142,6 +142,12 @@ pub enum Access {
         id: String,
         token: Secret,
         listen: bool,
+        #[serde(default)]
+        trickle_ice: bool,
+    },
+    Unpair {
+        id: String,
+        token: Secret,
     },
 }
 
@@ -184,6 +190,9 @@ pub enum Request {
     },
     Close {
         session: SessionId,
+    },
+    GetWake {
+        id: String,
     },
     SetWake {
         id: String,
@@ -228,6 +237,8 @@ pub enum Reply {
         peer_key: Secret,
         kind: SessionKind,
         side: RelaySide,
+        #[serde(default)]
+        trickle_ice: bool,
     },
     Signal {
         session: SessionId,
@@ -248,6 +259,11 @@ pub enum Reply {
     SendWake {
         request: SessionId,
         mac: [u8; 6],
+    },
+    WakeConfiguration {
+        mac: Option<[u8; 6]>,
+        via: Option<String>,
+        router_available: bool,
     },
     WakeSent,
 }
@@ -339,14 +355,17 @@ pub async fn write<T: Serialize>(
     io: &mut (impl AsyncWrite + Unpin),
     message: &T,
 ) -> io::Result<()> {
-    let data = serde_json::to_vec(message).map_err(io::Error::other)?;
-    if data.len() > MAX_FRAME {
+    let mut data = Vec::with_capacity(128);
+    data.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut data, message).map_err(io::Error::other)?;
+    let len = data.len() - 4;
+    if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "frame exceeds limit",
         ));
     }
-    io.write_u32(data.len() as u32).await?;
+    data[..4].copy_from_slice(&(len as u32).to_be_bytes());
     io.write_all(&data).await?;
     io.flush().await
 }

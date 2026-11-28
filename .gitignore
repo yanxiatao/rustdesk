@@ -16,6 +16,10 @@ cert.pfx
 *.bak
 *png
 *svg
+!/personal/branding/app-icon.png
+!/personal/branding/*.svg
+!/flutter/android/app/src/personal/res/mipmap-*/ic_launcher*.png
+!/flutter/android/app/src/personal/res/mipmap-*/ic_stat_logo.png
 *jpg
 sciter.dll
 **pdb

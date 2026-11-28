@@ -8,11 +8,12 @@ use rustdesk_personal_protocol::{
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddrV4},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
 };
 
 type Result<T> = std::result::Result<T, Rejection>;
@@ -22,7 +23,7 @@ const MAX_SESSIONS: usize = 24;
 const MAX_RELAY_STREAMS: usize = 4;
 const RELAY_WINDOW: Duration = Duration::from_secs(20);
 const SETUP_WINDOW: Duration = Duration::from_secs(30);
-const STUN_WINDOW: Duration = Duration::from_secs(15);
+const STUN_PER_ENDPOINT: u16 = 24;
 const WAKE_WINDOW: Duration = Duration::from_secs(5);
 const FIXED_PAIRING_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FIXED_ATTEMPTS: u8 = 6;
@@ -30,8 +31,9 @@ const MAX_FIXED_ATTEMPTS: u8 = 6;
 struct Channel {
     device: String,
     address: IpAddr,
-    inbox: mpsc::Sender<Reply>,
-    live: watch::Sender<bool>,
+    trickle_ice: bool,
+    inbox: mpsc::Sender<Box<Reply>>,
+    closing: mpsc::Sender<Box<Reply>>,
     expires: Instant,
 }
 
@@ -53,6 +55,15 @@ struct Relay {
     active: bool,
 }
 
+impl Session {
+    fn deadline(&self) -> Option<Instant> {
+        match &self.relay {
+            Some(relay) => (!relay.active).then_some(relay.expires),
+            None => (!self.direct).then_some(self.until),
+        }
+    }
+}
+
 struct PendingWake {
     caller: ChannelId,
     sender: ChannelId,
@@ -66,6 +77,7 @@ pub enum Work {
 }
 
 pub struct Hub {
+    pub deadlines_changed: Arc<Notify>,
     store: Store,
     channels: HashMap<ChannelId, Channel>,
     listeners: HashMap<String, ChannelId>,
@@ -82,6 +94,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(store: Store, lan_broadcast: Option<SocketAddrV4>, bitrate_mbps: u32) -> Self {
         Self {
+            deadlines_changed: Arc::default(),
             store,
             lan_broadcast,
             bitrate_mbps,
@@ -175,14 +188,28 @@ impl Hub {
         Ok(Reply::Enrolled { token, roles })
     }
 
+    pub fn unpair(&mut self, id: &str, token: &Secret) -> Result<Reply> {
+        let device = self
+            .store
+            .data
+            .devices
+            .get(id)
+            .ok_or(Rejection::Unauthorized)?;
+        if !store::verify(token, &device.token_verifier) {
+            return Err(Rejection::Unauthorized);
+        }
+        self.revoke(id)?;
+        Ok(Reply::Saved)
+    }
+
     pub fn authenticate(
         &mut self,
         request: Access,
-        inbox: mpsc::Sender<Reply>,
-        live: watch::Sender<bool>,
+        inbox: mpsc::Sender<Box<Reply>>,
+        closing: mpsc::Sender<Box<Reply>>,
         address: IpAddr,
     ) -> Result<(ChannelId, Roles)> {
-        let Access::Authenticate { id, token, listen } = request else {
+        let Access::Authenticate { id, token, listen, trickle_ice } = request else {
             return Err(Rejection::Invalid);
         };
         let device = self
@@ -219,11 +246,13 @@ impl Hub {
             Channel {
                 device: id,
                 address,
+                trickle_ice,
                 inbox,
-                live,
+                closing,
                 expires: Instant::now() + Duration::from_secs(LEASE_SECS),
             },
         );
+        self.deadlines_changed.notify_one();
         Ok((channel_id, roles))
     }
 
@@ -232,7 +261,7 @@ impl Hub {
             .get(&channel)
             .ok_or(Rejection::Offline)?
             .inbox
-            .try_send(message)
+            .try_send(Box::new(message))
             .map_err(|_| Rejection::Busy)
     }
 
@@ -240,7 +269,6 @@ impl Hub {
         let Some(channel) = self.channels.remove(&id) else {
             return;
         };
-        channel.live.send_replace(false);
         if self.listeners.get(&channel.device) == Some(&id) {
             self.listeners.remove(&channel.device);
             self.last_seen.insert(channel.device, store::unix_time());
@@ -268,6 +296,16 @@ impl Hub {
         }
     }
 
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.channels
+            .values()
+            .map(|channel| channel.expires)
+            .chain(self.sessions.values().filter_map(Session::deadline))
+            .chain(self.stun.values().map(|(until, _)| *until))
+            .chain(self.pending_wakes.values().map(|wake| wake.until))
+            .min()
+    }
+
     pub fn sweep(&mut self) {
         let now = Instant::now();
         let expired: Vec<_> = self
@@ -282,13 +320,10 @@ impl Hub {
             .sessions
             .iter()
             .filter_map(|(id, session)| {
-                let never_started =
-                    !session.direct && session.relay.is_none() && session.until <= now;
-                let relay_expired = session
-                    .relay
-                    .as_ref()
-                    .is_some_and(|relay| !relay.active && relay.expires <= now);
-                (never_started || relay_expired).then_some(*id)
+                session
+                    .deadline()
+                    .is_some_and(|end| end <= now)
+                    .then_some(*id)
             })
             .collect();
         for session in expired {
@@ -328,25 +363,30 @@ impl Hub {
             .channels
             .get_mut(&channel)
             .ok_or(Rejection::Unauthorized)?;
-        let actor = endpoint.device.clone();
         let roles = self
             .store
             .data
             .devices
-            .get(&actor)
+            .get(&endpoint.device)
             .ok_or(Rejection::Unauthorized)?
             .roles;
+        // A self-edit can remove the requester's channel before its reply reaches the writer.
+        let self_update = match &request {
+            Request::Edit { id, .. } | Request::Revoke { id } if id == &endpoint.device => {
+                Some(endpoint.closing.clone())
+            }
+            _ => None,
+        };
         let reply = match request {
             Request::Ping => {
                 endpoint.expires = Instant::now() + Duration::from_secs(LEASE_SECS);
                 Reply::Pong
             }
             Request::Devices => Reply::Devices {
-                devices: self.devices(if roles.admin || roles.control {
-                    None
-                } else {
-                    Some(&actor)
-                }),
+                devices: {
+                    let only = (!roles.admin && !roles.control).then(|| endpoint.device.clone());
+                    self.devices(only.as_deref())
+                },
             },
             Request::CreateCode { roles: grant } if roles.admin && valid_roles(grant) => {
                 let code = self.store.create_code(grant).map_err(internal)?;
@@ -382,6 +422,7 @@ impl Hub {
                 Reply::Saved
             }
             Request::Connect { target, kind } if roles.control => {
+                let actor = endpoint.device.clone();
                 self.create_session(channel, actor, target, kind)?
             }
             Request::Signal { session, ice } => {
@@ -394,6 +435,14 @@ impl Hub {
                 self.side(channel, session)?;
                 self.close_session(session);
                 return Ok(Work::Deferred);
+            }
+            Request::GetWake { id } if roles.admin => {
+                let device = self.store.data.devices.get(&id).ok_or(Rejection::Invalid)?;
+                Reply::WakeConfiguration {
+                    mac: device.wake.as_ref().map(|wake| wake.mac),
+                    via: device.wake.as_ref().and_then(|wake| wake.via.clone()),
+                    router_available: self.lan_broadcast.is_some(),
+                }
             }
             Request::SetWake { id, mac, via } if roles.admin => {
                 self.set_wake(&id, mac, via)?;
@@ -421,6 +470,12 @@ impl Hub {
             }
             _ => return Err(Rejection::Unauthorized),
         };
+        if let Some(closing) = self_update.filter(|_| !self.channels.contains_key(&channel)) {
+            closing
+                .try_send(Box::new(reply))
+                .map_err(|_| Rejection::Offline)?;
+            return Ok(Work::Deferred);
+        }
         Ok(Work::Reply(reply))
     }
 
@@ -475,12 +530,11 @@ impl Hub {
             return Err(Rejection::Invalid);
         }
         let host_key = host_device.public_key;
-        let controller_ip = self
-            .channels
-            .get(&controller)
-            .ok_or(Rejection::Offline)?
-            .address;
-        let host_ip = self.channels.get(&host).ok_or(Rejection::Offline)?.address;
+        let controller_channel = self.channels.get(&controller).ok_or(Rejection::Offline)?;
+        let host_channel = self.channels.get(&host).ok_or(Rejection::Offline)?;
+        let controller_ip = controller_channel.address;
+        let host_ip = host_channel.address;
+        let trickle_ice = controller_channel.trickle_ice && host_channel.trickle_ice;
         let session = store::random().map_err(internal)?;
         self.send(
             host,
@@ -491,23 +545,26 @@ impl Hub {
                 peer_key: controller_key,
                 kind,
                 side: RelaySide::Host,
+                trickle_ice,
             },
         )?;
-        for channel in [controller, host] {
-            let address = self
-                .channels
-                .get(&channel)
-                .ok_or(Rejection::Offline)?
-                .address;
-            self.stun
-                .insert(address, (Instant::now() + STUN_WINDOW, 24));
+        let now = Instant::now();
+        let until = now + SETUP_WINDOW;
+        for address in [controller_ip, host_ip] {
+            let grant = self.stun.entry(address).or_insert((until, 0));
+            let remaining = if grant.0 > now { grant.1 } else { 0 };
+            // Two peers can share one NAT address. Keep their combined allowance bounded.
+            *grant = (
+                until,
+                (remaining + STUN_PER_ENDPOINT).min(2 * STUN_PER_ENDPOINT),
+            );
         }
         self.sessions.insert(
             session,
             Session {
                 endpoints: [controller, host],
                 peers: [actor, target.clone()],
-                until: Instant::now() + SETUP_WINDOW,
+                until,
                 cancel: watch::channel(false).0,
                 relay: None,
                 offered: false,
@@ -515,6 +572,7 @@ impl Hub {
                 direct: false,
             },
         );
+        self.deadlines_changed.notify_one();
         Ok(Reply::Session {
             session,
             peer: target,
@@ -522,6 +580,7 @@ impl Hub {
             peer_key: host_key,
             kind,
             side: RelaySide::Controller,
+            trickle_ice,
         })
     }
 
@@ -597,6 +656,7 @@ impl Hub {
             active: false,
             held: None,
         });
+        self.deadlines_changed.notify_one();
         Ok(Reply::Relay {
             session: id,
             ticket: controller,
@@ -707,7 +767,9 @@ impl Hub {
     }
 
     fn set_wake(&mut self, id: &str, mac: Option<[u8; 6]>, via: Option<String>) -> Result<()> {
-        if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0) || mac.is_none() && via.is_some()
+        if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0)
+            || mac.is_none() && via.is_some()
+            || via.as_deref() == Some(id)
         {
             return Err(Rejection::Invalid);
         }
@@ -754,6 +816,7 @@ impl Hub {
                     until: Instant::now() + WAKE_WINDOW,
                 },
             );
+            self.deadlines_changed.notify_one();
             Ok(Work::Deferred)
         } else {
             let addr = self.lan_broadcast.ok_or(Rejection::WakeUnavailable)?;

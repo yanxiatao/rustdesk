@@ -34,6 +34,8 @@ import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
 import 'mobile/pages/terminal_page.dart';
+import 'mobile/pages/personal_terminal_sessions.dart';
+import 'models/personal_model.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
@@ -2719,7 +2721,10 @@ connect(BuildContext context, String id,
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (BuildContext context) => TerminalPage(
+          builder: (BuildContext context) => isAndroid && personalMode ? PersonalTerminalSessions(
+            id: id, loginMethod: loginMethod, password: password,
+            isSharedPassword: isSharedPassword, forceRelay: forceRelay,
+          ) : TerminalPage(
             id: id,
             loginMethod: loginMethod,
             password: password,

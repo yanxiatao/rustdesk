@@ -16,12 +16,14 @@ import './gestures.dart';
 class RawKeyFocusScope extends StatelessWidget {
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
+  final FocusOnKeyEventCallback? onKeyEvent;
   final InputModel inputModel;
   final Widget child;
 
   RawKeyFocusScope({
     this.focusNode,
     this.onFocusChange,
+    this.onKeyEvent,
     required this.inputModel,
     required this.child,
   });
@@ -45,8 +47,9 @@ class RawKeyFocusScope extends StatelessWidget {
                 : null,
             onKeyEvent: useRawKeyEvents
                 ? null
-                : (FocusNode node, KeyEvent event) =>
-                    inputModel.handleKeyEvent(event),
+                : onKeyEvent ??
+                    (FocusNode node, KeyEvent event) =>
+                        inputModel.handleKeyEvent(event),
             child: child));
   }
 }
@@ -102,6 +105,8 @@ class _RawTouchGestureDetectorRegionState
   // `onDoubleTap()` does not provide the position of the tap event.
   Offset _lastPosOfDoubleTapDown = Offset.zero;
   bool _touchModePanStarted = false;
+  bool _relativeHoldDragStarted = false;
+  Offset? _relativePanOrigin;
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -113,15 +118,30 @@ class _RawTouchGestureDetectorRegionState
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
-  bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
+  bool get handleTouch =>
+      ffiModel.touchMode || (!isMobile && (isDesktop || isWebDesktop));
+  bool get _useRelativePan =>
+      !handleTouch && inputModel.isMobileRelativeMouseActive;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return Listener(
+      onPointerDown: _useRelativePan
+          ? (event) {
+              if (kTouchBasedDeviceKinds.contains(event.kind)) {
+                lastDeviceKind = event.kind;
+                _relativePanOrigin = event.localPosition;
+              }
+            }
+          : null,
+      onPointerUp: _useRelativePan ? (_) => _relativePanOrigin = null : null,
+      onPointerCancel: _useRelativePan ? (_) => _relativePanOrigin = null : null,
+      child: RawGestureDetector(
+        child: widget.child,
+        gestures: makeGestures(context),
+      ),
     );
   }
 
@@ -329,6 +349,7 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!handleTouch) {
       if (isSpecialHoldDragActive) return;
+      _relativeHoldDragStarted = _useRelativePan;
       await inputModel.sendMouse('down', MouseButtons.left);
     }
   }
@@ -339,17 +360,40 @@ class _RawTouchGestureDetectorRegionState
     }
     if (!handleTouch) {
       if (isSpecialHoldDragActive) return;
-      await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      if (_useRelativePan) {
+        if (_relativeHoldDragStarted) await _sendRelativePan(d.delta);
+      } else {
+        await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
+      }
     }
   }
 
   onHoldDragEnd(DragEndDetails d) async {
+    if (_relativeHoldDragStarted || _useRelativePan) {
+      await _endRelativeHoldDrag();
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
     if (!handleTouch) {
       await inputModel.sendMouse('up', MouseButtons.left);
     }
+  }
+
+  Future<void> _sendRelativePan(Offset delta) =>
+      inputModel.sendMobileRelativeMouseMove(delta.dx, delta.dy);
+
+  Future<void> _endRelativeHoldDrag() async {
+    if (!_relativeHoldDragStarted) return;
+    _relativeHoldDragStarted = false;
+    if (_useRelativePan) await inputModel.sendMouse('up', MouseButtons.left);
+  }
+
+  @override
+  void dispose() {
+    _endRelativeHoldDrag();
+    super.dispose();
   }
 
   onOneFingerPanStart(BuildContext context, DragStartDetails d) async {
@@ -359,6 +403,7 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    if (_useRelativePan) return;
     if (handleTouch) {
       if (lastTapDownDetails != null) {
         await ffi.cursorModel.move(lastTapDownDetails.localPosition.dx,
@@ -386,7 +431,6 @@ class _RawTouchGestureDetectorRegionState
         await ffi.cursorModel
             .move(_cacheLongPressPosition.dx, _cacheLongPressPosition.dy);
       }
-      // In relative mouse mode, skip mouse down - only send movement via sendMobileRelativeMouseMove
       if (!inputModel.relativeMouseMode.value) {
         await inputModel.sendMouse('down', MouseButtons.left);
       }
@@ -408,15 +452,23 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    final origin = _relativePanOrigin;
+    _relativePanOrigin = null;
     if (ffi.cursorModel.shouldBlock(d.localPosition.dx, d.localPosition.dy)) {
       return;
     }
     if (handleTouch && !_touchModePanStarted) {
       return;
     }
-    // In relative mouse mode, send delta directly without position tracking.
-    if (inputModel.relativeMouseMode.value) {
-      await inputModel.sendMobileRelativeMouseMove(d.delta.dx, d.delta.dy);
+    if (_useRelativePan) {
+      // Include motion before the recognizer accepted the swipe.
+      if (origin != null && ffi.cursorModel.shouldBlock(origin.dx, origin.dy)) {
+        return;
+      }
+      await _sendRelativePan(
+          origin == null ? d.delta : d.localPosition - origin);
+    } else if (inputModel.relativeMouseMode.value) {
+      await _sendRelativePan(d.delta);
     } else {
       await ffi.cursorModel.updatePan(d.delta, d.localPosition, handleTouch);
     }
@@ -449,6 +501,7 @@ class _RawTouchGestureDetectorRegionState
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
     _lastTapDownDetails = null;
+    _relativePanOrigin = null;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -468,7 +521,11 @@ class _RawTouchGestureDetectorRegionState
       // Calculate delta manually to avoid the jumpy behavior.
       final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
-      await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      if (_useRelativePan) {
+        await _sendRelativePan(delta * 2.0);
+      } else {
+        await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      }
       return;
     }
 
@@ -511,12 +568,11 @@ class _RawTouchGestureDetectorRegionState
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
-    if (!isSpecialHoldDragActive) {
+    if (!_useRelativePan && !isSpecialHoldDragActive) {
       await inputModel.sendMouse('up', MouseButtons.left);
     }
   }
 
-  get onHoldDragCancel => null;
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
@@ -531,12 +587,14 @@ class _RawTouchGestureDetectorRegionState
         };
 
   makeGestures(BuildContext context) {
+    final supportedDevices = _useRelativePan ? kTouchBasedDeviceKinds : null;
     return <Type, GestureRecognizerFactory>{
       // Official
       TapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
               () => TapGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = supportedDevices
           ..onTapDown = onTapDown
           ..onTapUp = onTapUp
           ..onTap = onTap;
@@ -545,6 +603,7 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
               () => DoubleTapGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = supportedDevices
           ..onDoubleTapDown = onDoubleTapDown
           ..onDoubleTap = onDoubleTap;
       }),
@@ -552,6 +611,7 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
               () => LongPressGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = supportedDevices
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp
           ..onLongPress = onLongPress
@@ -562,14 +622,16 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(
               () => HoldTapMoveGestureRecognizer(),
               (instance) => instance
+                ..supportedDevices = supportedDevices
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
-                ..onHoldDragCancel = onHoldDragCancel
+                ..onHoldDragCancel = _useRelativePan ? _endRelativeHoldDrag : null
                 ..onHoldDragEnd = onHoldDragEnd),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {
         instance
+          ..supportedDevices = supportedDevices
           ..onDoubleFinerTap = onDoubleFinerTap
           ..onDoubleFinerTapDown = onDoubleFinerTapDown;
       }),
@@ -579,6 +641,10 @@ class _RawTouchGestureDetectorRegionState
         instance.onOneFingerPanStart =
             (DragStartDetails d) => onOneFingerPanStart(context, d);
         instance
+          ..supportedDevices = supportedDevices
+          ..gestureSettings = _useRelativePan
+              ? const DeviceGestureSettings(touchSlop: kTouchSlop / 2)
+              : null
           ..onOneFingerPanUpdate = onOneFingerPanUpdate
           ..onOneFingerPanEnd = onOneFingerPanEnd
           ..onOneFingerPanCancel = onOneFingerPanCancel
@@ -623,6 +689,7 @@ class RawPointerMouseRegion extends StatelessWidget {
         inputModel.onPointUpImage(evt);
       },
       onPointerMove: inputModel.onPointMoveImage,
+      onPointerCancel: isMobile ? inputModel.onPointCancelImage : null,
       onPointerSignal: inputModel.onPointerSignalImage,
       onPointerPanZoomStart: inputModel.onPointerPanZoomStart,
       onPointerPanZoomUpdate: inputModel.onPointerPanZoomUpdate,

@@ -27,12 +27,15 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
   static const _roles = ['主控和被控', '仅主控', '仅被控', '管理员'];
 
   late final _host = TextEditingController(text: widget.initial.idServer);
+  final _controlPort = TextEditingController();
+  final _relayPort = TextEditingController();
   late final _ca = TextEditingController(text: widget.initial.key);
   final _code = TextEditingController();
   final _alias = TextEditingController();
   final _fixedCode = TextEditingController();
   String _role = _roles.first;
   bool? _paired;
+  bool _unreadableProfile = false;
   bool _admin = false;
   bool _busy = false;
   String? _error;
@@ -52,7 +55,15 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
 
   @override
   void dispose() {
-    for (final controller in [_host, _ca, _code, _alias, _fixedCode]) {
+    for (final controller in [
+      _host,
+      _controlPort,
+      _relayPort,
+      _ca,
+      _code,
+      _alias,
+      _fixedCode
+    ]) {
       controller.dispose();
     }
     super.dispose();
@@ -68,7 +79,12 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
     try {
       await action();
     } catch (error) {
-      if (mounted) setState(() => _error = personalErrorMessage(error));
+      if (mounted) {
+        setState(() {
+          _error = personalErrorMessage(error);
+          if (error is UnreadablePersonalProfile) _unreadableProfile = true;
+        });
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -81,6 +97,8 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
         if (paired && status['host'] is String) {
           _host.text = status['host'] as String;
         }
+        _controlPort.text = (status['control_port'] as int).toString();
+        _relayPort.text = (status['relay_port'] as int).toString();
         setState(() => _paired = paired);
         if (paired) {
           final devices = await personalRequest({'op': 'devices'});
@@ -90,11 +108,23 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
         }
       });
 
+  int? _port(String label, String text) {
+    final value = text.trim();
+    if (value.isEmpty) return null;
+    final port = int.tryParse(value, radix: 10);
+    if (port == null || port < 1 || port > 65535) {
+      throw StateError('$label须为 1 到 65535 的整数');
+    }
+    return port;
+  }
+
   Future<void> _enroll() => _run(() async {
         await personalCommand({
           'op': 'enroll',
           'input': {
             'host': _host.text.trim(),
+            'control_port': _port('控制端口', _controlPort.text),
+            'relay_port': _port('中继端口', _relayPort.text),
             'ca_der': _ca.text.trim(),
             'code': _code.text.trim(),
             'alias': _alias.text.trim(),
@@ -138,7 +168,8 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
                 ));
       });
 
-  Future<bool> _confirm(String title, String message) async =>
+  Future<bool> _confirm(String title, String message,
+          {String? confirmLabel}) async =>
       await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
@@ -150,7 +181,7 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
                       child: Text(translate('Cancel'))),
                   TextButton(
                       onPressed: () => Navigator.pop(context, true),
-                      child: Text(translate('OK'))),
+                      child: Text(confirmLabel ?? translate('OK'))),
                 ],
               )) ??
       false;
@@ -164,17 +195,36 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
   }
 
   Future<void> _forget() async {
-    if (!await _confirm('清除本机配对', '重新配对前，管理员需要撤销服务端的原设备记录。')) {
+    if (!await _confirm(
+        _unreadableProfile ? '清除本机配对' : '取消配对',
+        _unreadableProfile
+            ? '清除凭据后可以重新配对。原服务器仍可能保留本机登记，需由管理员另行撤销。'
+            : '服务端将移除本机并断开本机的远程会话。',
+        confirmLabel: _unreadableProfile ? '仅清除本机配对' : null)) {
       return;
     }
     await _run(() async {
-      await personalCommand({'op': 'forget'});
+      final result = await personalCommand({
+        'op': _unreadableProfile ? 'forget_local' : 'forget',
+      });
+      final reason = result['unconfirmed'];
+      if (reason != null) {
+        if (!mounted) return;
+        if (!await _confirm('无法确认服务器已撤销配对',
+            '连接原服务器失败（$reason）。清除本机凭据后可以重新配对。原服务器可能仍保留本机登记，可由管理员另行撤销。取消可保留凭据，稍后重试。',
+            confirmLabel: '仅清除本机配对')) {
+          return;
+        }
+        await personalCommand({'op': 'forget_local'});
+      }
       if (mounted) Navigator.pop(context, true);
     });
   }
 
   Widget _field(String label, TextEditingController controller,
-          {bool readOnly = false, bool obscure = false}) =>
+          {bool readOnly = false,
+          bool obscure = false,
+          TextInputType? keyboardType}) =>
       Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: TextField(
@@ -182,6 +232,7 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
           readOnly: readOnly,
           enabled: !_busy,
           obscureText: obscure,
+          keyboardType: keyboardType,
           autocorrect: false,
           enableSuggestions: false,
           decoration: InputDecoration(labelText: label),
@@ -199,9 +250,21 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (_paired != null)
+              if (_paired != null) ...[
                 _field(translate('ID Server'), _host,
                     readOnly: _paired == true),
+                Row(children: [
+                  Expanded(
+                      child: _field('控制端口', _controlPort,
+                          readOnly: _paired == true,
+                          keyboardType: TextInputType.number)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                      child: _field('中继端口', _relayPort,
+                          readOnly: _paired == true,
+                          keyboardType: TextInputType.number)),
+                ]),
+              ],
               if (_paired == false) ...[
                 _field('Key（服务器 CA）', _ca),
                 _field('配对码', _code, obscure: true),
@@ -249,9 +312,10 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
           ),
         ),
         actions: [
-          if (_paired == true)
+          if (_paired == true || _unreadableProfile)
             TextButton(
-                onPressed: _busy ? null : _forget, child: const Text('清除本机配对')),
+                onPressed: _busy ? null : _forget,
+                child: Text(_unreadableProfile ? '仅清除本机配对' : '取消配对')),
           TextButton(
               onPressed: _busy ? null : () => Navigator.pop(context, false),
               child: Text(translate(_paired == false ? 'Cancel' : 'Close'))),

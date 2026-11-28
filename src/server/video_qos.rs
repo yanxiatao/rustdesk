@@ -11,7 +11,8 @@ a. new user connected => set to INIT_FPS
 b. TestDelay reply => update the user's fps from the excess delay, the reply's delay
    above the baseline this connection has shown so far:
      startup: two consecutive replies with excess < 50 ms permit doubling toward
-       the viewer's cap; a higher excess or a brake ends this acceleration;
+       the viewer's cap (tripling on confirmed high-refresh LAN at <= 35 ms RTT);
+       a higher excess or a brake ends this acceleration;
      excess < DELAY_THRESHOLD_150MS: a good reply; grows the fps, and after a
        reduction returns to the level held before it after two good replies;
      excess >= DELAY_THRESHOLD_150MS: a bad reply; nothing happens until three in a
@@ -50,7 +51,10 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = if cfg!(feature = "personal") { 144 } else { 120 };
+#[cfg(feature = "personal")]
+pub const MAX_FPS: u32 = crate::personal::HOST_VIDEO_FPS as u32;
+#[cfg(not(feature = "personal"))]
+pub const MAX_FPS: u32 = 120;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -65,6 +69,14 @@ const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
+
+#[cfg(feature = "personal")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DataSaver {
+    Off,
+    FullRefinement,
+    Balanced,
+}
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
@@ -181,6 +193,7 @@ impl UserDelay {
         cap: u32,
         delay: u32,
         braked: bool,
+        growth: u32,
     ) -> u32 {
         if self.startup_good_samples == u8::MAX {
             return fps;
@@ -197,7 +210,7 @@ impl UserDelay {
             return fps;
         }
         self.startup_good_samples = 0;
-        let accelerated = fps.max(current_fps.saturating_mul(2)).min(cap);
+        let accelerated = fps.max(current_fps.saturating_mul(growth)).min(cap);
         if accelerated >= cap {
             self.startup_good_samples = u8::MAX;
         }
@@ -263,7 +276,15 @@ struct UserData {
     auto_adjust_fps: Option<u32>, // reserve for compatibility
     custom_fps: Option<u32>,
     #[cfg(feature = "personal")]
+    personal_desktop: bool,
+    #[cfg(feature = "personal")]
     personal_bitrate_kbps: Option<u32>,
+    #[cfg(feature = "personal")]
+    personal_data_saver: bool,
+    #[cfg(feature = "personal")]
+    personal_lan_high_bitrate: bool,
+    #[cfg(feature = "personal")]
+    supports_personal_h264_filler: bool,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
     record: bool,
@@ -271,6 +292,15 @@ struct UserData {
 }
 
 impl UserData {
+    #[cfg(feature = "personal")]
+    fn bitrate_first_fps_floor(&self) -> u32 {
+        if self.personal_desktop {
+            FPS
+        } else {
+            MIN_AUTO_FPS
+        }
+    }
+
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
         let mut fps = self.custom_fps.unwrap_or(FPS);
@@ -287,6 +317,8 @@ impl UserData {
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
     support_changing_quality: bool,
+    #[cfg(feature = "personal")]
+    dimensions: Option<(u32, u32)>,
 }
 
 // Main QoS controller structure
@@ -325,16 +357,163 @@ impl VideoQoS {
     #[cfg(feature = "personal")]
     pub fn personal_bitrate_limit(&mut self, id: i32, limit: Option<u32>) {
         if let Some(user) = self.users.get_mut(&id) {
+            // An authorized personal desktop sets a limit even in automatic mode (None).
+            user.personal_desktop = true;
             user.personal_bitrate_kbps = limit;
         }
     }
 
     #[cfg(feature = "personal")]
-    pub fn personal_ratio_cap(&self, width: u32, height: u32) -> Option<f32> {
-        let limit = self.users.values().filter_map(|user| user.personal_bitrate_kbps).min()?;
+    pub fn personal_data_saver(&mut self, id: i32, enabled: bool) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.personal_data_saver = enabled;
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn personal_lan_high_bitrate(&mut self, id: i32, enabled: bool) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.personal_lan_high_bitrate = enabled;
+        }
+    }
+
+    #[cfg(all(windows, feature = "personal"))]
+    pub(super) fn personal_can_prefetch_video(&self, id: i32) -> bool {
+        self.fps() >= 240
+            && self.personal_session_budget_kbps().is_none()
+            && self.users.get(&id).is_some_and(|user| user.personal_lan_high_bitrate && !user.personal_data_saver)
+    }
+
+    #[cfg(feature = "personal")]
+    fn personal_lan_quality_factor(&self) -> f32 {
+        if self.users.is_empty()
+            || !self.users.values().all(|user| user.personal_lan_high_bitrate && !user.personal_data_saver)
+        {
+            return 1.0;
+        }
+        // The LAN presets use the same targets as 200% and 500% custom quality.
+        // Keep the adaptive controller in its original units so congestion can still lower either preset.
+        match self.latest_quality() {
+            Quality::Balanced => 4.0 / BR_BALANCED,
+            Quality::Best => 10.0 / BR_BEST,
+            Quality::Low | Quality::Custom(_) => 1.0,
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    pub(super) fn set_personal_h264_filler_support(&mut self, id: i32) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.supports_personal_h264_filler = true;
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    pub(super) fn supports_personal_h264_filler(&self, id: i32) -> bool {
+        self.users.get(&id).is_some_and(|user| {
+            user.personal_data_saver && user.supports_personal_h264_filler
+        })
+    }
+
+    #[cfg(feature = "personal")]
+    pub(super) fn data_saver(&self, record_incoming: bool) -> DataSaver {
+        if record_incoming
+            || self.users.is_empty()
+            || !self.users.values().all(|user| user.personal_data_saver)
+            || self.record()
+        {
+            DataSaver::Off
+        } else if matches!(self.latest_quality(), Quality::Balanced) {
+            DataSaver::Balanced
+        } else {
+            DataSaver::FullRefinement
+        }
+    }
+
+    // Encoder rebuilds temporarily remove a display. Select backends from the session limit
+    // and divide it among the active displays only when computing bitrate and pacing.
+    #[cfg(feature = "personal")]
+    fn personal_session_budget_kbps(&self) -> Option<std::num::NonZeroU32> {
+        let budget = self.users.values().filter_map(|user| user.personal_bitrate_kbps).min()?;
+        std::num::NonZeroU32::new(budget.max(1))
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn personal_stream_budget_kbps(&self) -> Option<std::num::NonZeroU32> {
+        let budget = self.personal_session_budget_kbps()?.get();
+        std::num::NonZeroU32::new((budget / self.displays.len().max(1) as u32).max(1))
+    }
+
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    pub(super) fn personal_prefers_high_refresh_capture(&self) -> bool {
+        self.personal_session_budget_kbps().map_or(true, |limit| limit.get() > 8_000)
+            && !self.users.is_empty()
+            && self.users.values().all(|user| {
+                user.custom_fps.is_some_and(|fps| fps >= 90) && !user.personal_data_saver
+            })
+    }
+
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    pub(super) fn personal_limited_nvenc_fps(
+        &self,
+        dimensions: (u32, u32),
+        record_incoming: bool,
+    ) -> Option<u32> {
+        let (width, height) = dimensions;
+        let budget = self.personal_session_budget_kbps()?.get();
+        if budget > 8_000 || record_incoming || self.record() {
+            return None;
+        }
+        // A higher nominal rate gives NVENC a smaller frame size target while
+        // the sender still enforces the user's requested rate and byte limit.
+        if matches!(dimensions, (1920, 1080) | (1080, 1920)) {
+            let min_requested_fps = if budget <= 4_000 { 30 } else { 60 };
+            return self
+                .users
+                .values()
+                .all(|user| {
+                    user.personal_data_saver && user.custom_fps.unwrap_or(FPS) >= min_requested_fps
+                })
+                .then_some(60);
+        }
+        (u64::from(width) * u64::from(height) <= 1280 * 720
+            && self
+                .users
+                .values()
+                .all(|user| user.custom_fps.is_some_and(|fps| fps >= 144))
+            && matches!(self.latest_quality(), Quality::Balanced))
+        .then_some(45)
+    }
+
+    #[cfg(feature = "personal")]
+    fn personal_ratio_cap(&self, width: u32, height: u32) -> Option<f32> {
+        let limit = self.personal_stream_budget_kbps()?.get();
         let base = scrap::codec::base_bitrate(width, height).max(1) as f32;
         let encoder_headroom = if cfg!(target_os = "android") { 5.0 } else { 2.0 };
-        Some(limit as f32 / (base * encoder_headroom * self.displays.len().max(1) as f32))
+        Some(limit as f32 / (base * encoder_headroom))
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn personal_stream_ratio(&mut self, width: u32, height: u32) -> f32 {
+        let desired = self.ratio() * self.personal_lan_quality_factor();
+        self.personal_ratio_cap(width, height)
+            .map_or(desired, |cap| desired.min(cap))
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn set_personal_dimensions(&mut self, name: &str, width: u32, height: u32) {
+        if let Some(display) = self.displays.get_mut(name) {
+            display.dimensions = Some((width, height));
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    fn active_personal_cap(&self) -> Option<f32> {
+        self.displays
+            .values()
+            .filter_map(|display| display.dimensions)
+            .filter_map(|(width, height)| self.personal_ratio_cap(width, height))
+            .reduce(f32::min)
+            .map(|cap| cap / self.personal_lan_quality_factor())
     }
 
     fn now(&self) -> Instant {
@@ -384,6 +563,10 @@ impl VideoQoS {
 
     // Get current bitrate ratio with bounds checking
     pub fn ratio(&mut self) -> f32 {
+        #[cfg(feature = "personal")]
+        if self.ratio > 0.0 && self.ratio < BR_MIN_HIGH_RESOLUTION {
+            return self.ratio;
+        }
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
             self.ratio = BR_BALANCED;
         }
@@ -572,14 +755,29 @@ impl VideoQoS {
             if bitrate_first {
                 // While the bitrate can still come down, the frame rate keeps its floor.
                 fps = fps.max(min_fps);
+                #[cfg(feature = "personal")]
+                {
+                    fps = fps.max(user.bitrate_first_fps_floor().min(current_fps));
+                }
             }
             fps = fps.max(MIN_AUTO_FPS.min(user_cap));
             fps = user
                 .delay
                 .limit_fps_change(current_fps, fps, delay, bitrate_first, braked);
+            let startup_growth = 2;
+            #[cfg(all(windows, feature = "personal"))]
+            let startup_growth = if user.personal_lan_high_bitrate
+                && !user.personal_data_saver
+                && user_cap >= 90
+                && delay <= 35
+            {
+                3
+            } else {
+                startup_growth
+            };
             fps = user
                 .delay
-                .accelerate_startup(current_fps, fps, user_cap, delay, braked);
+                .accelerate_startup(current_fps, fps, user_cap, delay, braked, startup_growth);
             reduce_bitrate = bitrate_first
                 && user.delay.needs_bitrate_reduction()
                 && user.delay.replies_after_bitrate_reduction.is_none();
@@ -615,12 +813,14 @@ impl VideoQoS {
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
-        let Some(user) = self.users.get_mut(&id) else {
-            return;
-        };
         if elapsed <= 2000 {
             return;
         }
+        #[cfg(feature = "personal")]
+        let bitrate_first = elapsed < 3000 && self.can_reduce_bitrate();
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
         user.delay.stall_ticks = user.delay.stall_ticks.saturating_add(1);
         user.delay.add_delay(elapsed as u32);
         // Halve for every second the probe stays out beyond the first: two seconds
@@ -638,8 +838,15 @@ impl VideoQoS {
         let user_cap = user.fps_cap();
         // The floor is a floor, not a lift: a target already below it stays.
         let current = user.delay.fps.unwrap_or(reference);
+        let floor = MIN_AUTO_FPS;
+        #[cfg(feature = "personal")]
+        let floor = if bitrate_first {
+            user.bitrate_first_fps_floor()
+        } else {
+            floor
+        };
         let fps = (reference / divisor)
-            .clamp(MIN_AUTO_FPS.min(user_cap), user_cap)
+            .clamp(floor.min(user_cap), user_cap)
             .min(current);
         user.delay.fps = Some(fps);
         log::trace!(
@@ -704,13 +911,14 @@ impl VideoQoS {
 
     // Lowest ratio the latest quality allows: keeps about 1Mbps at high resolutions.
     fn min_ratio(&self) -> f32 {
+        let current_ratio = self.adaptive_ratio();
         let current_bitrate = self.bitrate();
         let ratio_1mbps = if current_bitrate > 0 {
-            Some((self.ratio * 1000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))
+            Some((current_ratio * 1000.0 / current_bitrate as f32).max(BR_MIN_HIGH_RESOLUTION))
         } else {
             None
         };
-        match self.latest_quality() {
+        let floor = match self.latest_quality() {
             Quality::Best => {
                 let mut min = BR_BEST / 2.5;
                 if let Some(ratio_1mbps) = ratio_1mbps {
@@ -730,13 +938,29 @@ impl VideoQoS {
                 min.max(BR_MIN_HIGH_RESOLUTION)
             }
             Quality::Low | Quality::Custom(_) => BR_MIN_HIGH_RESOLUTION,
+        };
+        #[cfg(feature = "personal")]
+        let floor = self.active_personal_cap().map_or_else(
+            || floor.min(current_ratio),
+            |cap| floor.min(cap / 4.0),
+        );
+        floor
+    }
+
+    fn adaptive_ratio(&self) -> f32 {
+        #[cfg(feature = "personal")]
+        if let Some(cap) = self.active_personal_cap() {
+            return self.ratio.min(cap);
         }
+        self.ratio
     }
 
     // Whether congestion can still be answered with a lower bitrate.  Within two
     // percent of the floor another step is not worth waiting a cooldown for.
     fn can_reduce_bitrate(&self) -> bool {
-        self.in_vbr_state() && !self.displays.is_empty() && self.ratio > self.min_ratio() * 1.02
+        self.in_vbr_state()
+            && !self.displays.is_empty()
+            && self.adaptive_ratio() > self.min_ratio() * 1.02
     }
 
     // Every ratio adjustment starts a new window for the dynamic screen counters.
@@ -769,7 +993,13 @@ impl VideoQoS {
         }
 
         let target_ratio = self.latest_quality().ratio();
-        let current_ratio = self.ratio;
+        let current_ratio = self.adaptive_ratio();
+        #[cfg(feature = "personal")]
+        if reduction.is_none() && current_ratio < self.ratio {
+            self.reset_send_counters();
+            self.adjust_ratio_instant = self.now();
+            return;
+        }
         let current_bitrate = self.bitrate();
 
         // Calculate ratio for adding 150kbps bandwidth
@@ -781,6 +1011,8 @@ impl VideoQoS {
 
         let min = self.min_ratio();
         let max = target_ratio * MAX_BR_MULTIPLE;
+        #[cfg(feature = "personal")]
+        let max = self.active_personal_cap().map_or(max, |cap| max.min(cap));
 
         let mut v = current_ratio;
 

@@ -27,6 +27,7 @@ const kUseBothPasswords = "use-both-passwords";
 
 class ServerModel with ChangeNotifier {
   bool _isStart = false; // Android MainService status
+  bool _bootHost = false;
   bool _mediaOk = false;
   bool _inputOk = false;
   bool _audioOk = false;
@@ -54,7 +55,9 @@ class ServerModel with ChangeNotifier {
 
   final _wakelockKey = UniqueKey();
 
-  bool get isStart => _isStart;
+  bool get isStart => _isStart || _bootHost;
+
+  bool get bootHostWaitingForCapture => _bootHost && !_mediaOk;
 
   bool get mediaOk => _mediaOk;
 
@@ -376,8 +379,8 @@ class ServerModel with ChangeNotifier {
   }
 
   /// Toggle the screen sharing service.
-  toggleService() async {
-    if (_isStart) {
+  Future<void> toggleService({bool stop = false}) async {
+    if (stop || (_isStart && !bootHostWaitingForCapture)) {
       final res = await parent.target?.dialogManager
           .show<bool>((setState, close, context) {
         submit() => close(true);
@@ -455,12 +458,23 @@ class ServerModel with ChangeNotifier {
   /// Stop the screen sharing service.
   Future<void> stopService() async {
     _isStart = false;
+    _bootHost = false;
     closeAll();
     await parent.target?.invokeMethod("stop_service");
     await bind.mainStopService();
     notifyListeners();
     // for androidUpdatekeepScreenOn only
     WakelockManager.disable(_wakelockKey);
+  }
+
+  Future<void> cancelScreenCapture() async {
+    if (_bootHost) {
+      _isStart = false;
+      WakelockManager.disable(_wakelockKey);
+      notifyListeners();
+    } else {
+      await stopService();
+    }
   }
 
   fetchID() async {
@@ -474,6 +488,10 @@ class ServerModel with ChangeNotifier {
   changeStatue(String name, bool value) {
     debugPrint("changeStatue value $value");
     switch (name) {
+      case "boot_host":
+        if (_bootHost == value) return;
+        _bootHost = value;
+        break;
       case "media":
         _mediaOk = value;
         if (value && !_isStart) {

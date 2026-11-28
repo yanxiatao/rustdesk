@@ -121,6 +121,7 @@ pub unsafe fn install_driver(
     let hardware_id = OsStr::new(hardware_id)
         .encode_wide()
         .chain(Some(0).into_iter())
+        .chain(Some(0))
         .collect::<Vec<u16>>();
 
     let mut class_guid: GUID = std::mem::zeroed();
@@ -456,4 +457,180 @@ unsafe fn open_device_handle(interface_guid: &GUID) -> Result<HANDLE, DeviceErro
         return Err(DeviceError::new_api_last_err("CreateFileW"));
     }
     Ok(h_device)
+}
+
+#[cfg(feature = "personal")]
+pub(crate) fn device_interface_instance(path: &[u16]) -> Result<u32, DeviceError> {
+    unsafe {
+        let devices = DeviceInfo(SetupDiCreateDeviceInfoList(null_mut(), null_mut()));
+        if *devices == INVALID_HANDLE_VALUE {
+            return Err(DeviceError::new_api_last_err("SetupDiCreateDeviceInfoList"));
+        }
+        let mut interface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
+        interface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as _;
+        if SetupDiOpenDeviceInterfaceW(*devices, path.as_ptr(), 0, &mut interface) == FALSE {
+            return Err(DeviceError::new_api_last_err("SetupDiOpenDeviceInterfaceW"));
+        }
+
+        let mut device: SP_DEVINFO_DATA = std::mem::zeroed();
+        device.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as _;
+        let mut required_len = 0;
+        SetupDiGetDeviceInterfaceDetailW(
+            *devices,
+            &mut interface,
+            null_mut(),
+            0,
+            &mut required_len,
+            &mut device,
+        );
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as _) || device.DevInst == 0 {
+            return Err(DeviceError::WinApiLastErr(
+                "SetupDiGetDeviceInterfaceDetailW".to_owned(),
+                error,
+            ));
+        }
+        Ok(device.DevInst)
+    }
+}
+
+#[cfg(feature = "personal")]
+pub(crate) fn open_exclusive_device(
+    interface_guid: &GUID,
+) -> Result<(std::os::windows::io::OwnedHandle, u32), DeviceError> {
+    use std::os::windows::io::FromRawHandle;
+
+    unsafe {
+        let path = get_device_path(interface_guid)?;
+        let instance = device_interface_instance(&path)?;
+        let handle = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE || handle == NULL {
+            return Err(DeviceError::new_api_last_err("CreateFileW"));
+        }
+        Ok((
+            std::os::windows::io::OwnedHandle::from_raw_handle(handle.cast()),
+            instance,
+        ))
+    }
+}
+
+#[cfg(feature = "personal")]
+pub(crate) fn matching_hardware_id<'a>(ids: &[u16], supported: &[&'a str]) -> Option<&'a str> {
+    ids.split(|value| *value == 0)
+        .take_while(|id| !id.is_empty())
+        .find_map(|id| {
+            let id = String::from_utf16_lossy(id);
+            supported.iter().copied().find(|known| id.eq_ignore_ascii_case(known))
+        })
+}
+
+#[cfg(feature = "personal")]
+pub(crate) fn display_driver_status<'a>(
+    hardware_ids: &[&'a str],
+) -> Result<Option<(u32, u32, &'a str)>, DeviceError> {
+    use winapi::{
+        shared::{
+            cfg::{CM_PROB_NEED_RESTART, DN_STARTED},
+            devguid::GUID_DEVCLASS_DISPLAY,
+            winerror::ERROR_INVALID_DATA,
+        },
+        um::cfgmgr32::{CM_Get_DevNode_Status, CR_SUCCESS},
+    };
+
+    let devices = DeviceInfo::setup_di_get_class_devs_ex_w(&GUID_DEVCLASS_DISPLAY, DIGCF_PRESENT)?;
+    if *devices == INVALID_HANDLE_VALUE {
+        return Err(DeviceError::new_api_last_err("SetupDiGetClassDevsExW"));
+    }
+    let mut result = None;
+    for index in 0.. {
+        let mut device: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        device.cbSize = std::mem::size_of::<SP_DEVINFO_DATA>() as _;
+        if unsafe { SetupDiEnumDeviceInfo(*devices, index, &mut device) } == FALSE {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
+                break;
+            }
+            return Err(DeviceError::WinApiLastErr(
+                "SetupDiEnumDeviceInfo".to_owned(),
+                error,
+            ));
+        }
+        let mut ids = [0u16; 1024];
+        if unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                *devices,
+                &mut device,
+                SPDRP_HARDWAREID,
+                null_mut(),
+                ids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&ids) as u32,
+                null_mut(),
+            )
+        } == FALSE
+        {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_DATA as i32) {
+                continue;
+            }
+            return Err(DeviceError::WinApiLastErr(
+                "SetupDiGetDeviceRegistryPropertyW".to_owned(),
+                error,
+            ));
+        }
+        let Some(id) = matching_hardware_id(&ids, hardware_ids) else {
+            continue;
+        };
+        let mut status = 0;
+        let mut problem = 0;
+        let code = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device.DevInst, 0) };
+        if code != CR_SUCCESS {
+            return Err(DeviceError::WinApiErrCode(
+                "CM_Get_DevNode_Status".to_owned(),
+                code,
+            ));
+        }
+        if status & DN_STARTED != 0 && problem == 0 {
+            return Ok(Some((status, problem, id)));
+        }
+        if result.is_none() || problem == CM_PROB_NEED_RESTART {
+            result = Some((status, problem, id));
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "personal")]
+pub(crate) fn update_display_driver(
+    inf_path: &str,
+    hardware_id: &str,
+) -> Result<bool, DeviceError> {
+    let inf: Vec<_> = OsStr::new(inf_path).encode_wide().chain(Some(0)).collect();
+    let id: Vec<_> = OsStr::new(hardware_id)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut reboot_required = FALSE;
+    if unsafe {
+        UpdateDriverForPlugAndPlayDevicesW(
+            null_mut(),
+            id.as_ptr(),
+            inf.as_ptr(),
+            1,
+            &mut reboot_required,
+        )
+    } == FALSE
+    {
+        return Err(DeviceError::new_api_last_err(
+            "UpdateDriverForPlugAndPlayDevicesW",
+        ));
+    }
+    Ok(reboot_required == TRUE)
 }

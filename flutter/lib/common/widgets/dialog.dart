@@ -19,6 +19,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'address_book.dart';
+import 'personal_device_fields.dart';
 
 void clientClose(SessionID sessionId, FFI ffi) async {
   if (allowAskForNoteAtEndOfConnection(ffi, true)) {
@@ -1835,6 +1836,41 @@ void showConfirmSwitchSidesDialog(
       onCancel: close,
     );
   });
+}
+
+Future<void> personalSessionQualityDialog(BuildContext context, FFI ffi) async {
+  final sessionId = ffi.sessionId;
+  await bind.sessionSetImageQuality(
+      sessionId: sessionId, value: kRemoteImageQualityCustom);
+  final quality = await bind.sessionGetCustomImageQuality(sessionId: sessionId);
+  final fps = await bind.sessionGetOption(
+      sessionId: sessionId, arg: 'custom-fps');
+  const bitrateKey = 'personal-bitrate-mbps';
+  final bitrate = await bind.sessionGetPeerOption(
+      sessionId: sessionId, name: bitrateKey);
+  if (!context.mounted || ffi.closed || ffi.sessionId != sessionId) return;
+  final settings = await showPersonalVideoSettings(
+    context,
+    title: '自定义画质',
+    quality: quality != null && quality.isNotEmpty
+        ? quality.first.toString()
+        : kDefaultQuality.toInt().toString(),
+    fps: fps ?? '',
+    bitrate: bitrate,
+    maxFps: switch (ffi.ffiModel.pi.platformAdditions['personal_max_fps']) {
+      final int cap when cap >= 5 => cap.clamp(5, personalMaxVideoFps),
+      _ => personalLegacyVideoFps,
+    },
+    supportsDataSaver: false,
+  );
+  if (settings == null || ffi.closed || ffi.sessionId != sessionId) return;
+  await bind.sessionSetCustomImageQuality(
+      sessionId: sessionId, value: settings.quality!);
+  if (settings.changedFps case final fps?) {
+    await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps);
+  }
+  await bind.sessionPeerOption(
+      sessionId: sessionId, name: bitrateKey, value: settings.bitrate);
 }
 
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {

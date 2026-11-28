@@ -1,8 +1,10 @@
-use std::{io, mem, ptr, slice};
+use std::{io, mem, ptr, slice, time::Duration};
 pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
 pub mod mag;
+#[cfg(all(feature = "vram", feature = "wgc"))]
+mod wgc;
 
 use winapi::{
     shared::{
@@ -69,6 +71,8 @@ pub struct Capturer {
     rotate: Rotate,
     frame_state: FrameState,
     hdr: Option<hdr::HdrToSdr>,
+    #[cfg(all(feature = "vram", feature = "wgc"))]
+    wgc: Option<wgc::Capture>,
 }
 
 impl Capturer {
@@ -188,6 +192,8 @@ impl Capturer {
             rotate,
             frame_state: FrameState::Idle,
             hdr: None,
+            #[cfg(all(feature = "vram", feature = "wgc"))]
+            wgc: None,
         })
     }
 
@@ -437,6 +443,35 @@ impl Capturer {
         self.output_texture = texture;
     }
 
+    #[cfg(all(feature = "vram", feature = "wgc"))]
+    pub fn try_use_wgc(&mut self) -> io::Result<bool> {
+        if self.wgc.is_some() {
+            return Ok(true);
+        }
+        if !self.output_texture
+            || self.duplication.is_null()
+            || self.adapter_desc1.VendorId != 0x10de
+            || self.display.rotation() != DXGI_MODE_ROTATION_IDENTITY
+        {
+            return Ok(false);
+        }
+        unsafe {
+            let mut desc: DXGI_OUTDUPL_DESC = mem::zeroed();
+            (*self.duplication.0).GetDesc(&mut desc);
+            if desc.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || self.fastlane {
+                return Ok(false);
+            }
+            self.release_frame()?;
+            let Some(capture) = wgc::Capture::new(&self.display, self.device.0)? else {
+                return Ok(false);
+            };
+            self.texture = ComPtr(ptr::null_mut());
+            self.duplication = ComPtr(ptr::null_mut());
+            self.wgc = Some(capture);
+        }
+        Ok(true)
+    }
+
     /// Probe duplication access without copying or mapping desktop pixels.
     pub fn probe_frame(&mut self) -> io::Result<()> {
         const NO_WAIT: UINT = 0;
@@ -529,13 +564,17 @@ impl Capturer {
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
+        self.frame_with_timeout(Duration::from_millis(timeout.into()))
+    }
+
+    pub(crate) fn frame_with_timeout(&mut self, timeout: Duration) -> io::Result<Frame<'_>> {
         if self.output_texture {
             Ok(Frame::Texture(self.get_texture(timeout)?))
         } else {
             let width = self.width;
             let height = self.height;
             Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
-                self.get_pixelbuffer(timeout)?,
+                self.get_pixelbuffer(timeout.as_millis() as UINT)?,
                 width,
                 height,
             )))
@@ -605,7 +644,11 @@ impl Capturer {
         }
     }
 
-    fn get_texture(&mut self, timeout: UINT) -> io::Result<(*mut c_void, usize)> {
+    fn get_texture(&mut self, timeout: Duration) -> io::Result<(*mut c_void, usize)> {
+        #[cfg(all(feature = "vram", feature = "wgc"))]
+        if let Some(capture) = self.wgc.as_mut() {
+            return capture.frame(timeout);
+        }
         unsafe {
             if self.duplication.0.is_null() {
                 return Err(std::io::ErrorKind::AddrNotAvailable.into());
@@ -615,7 +658,11 @@ impl Capturer {
             #[allow(invalid_value)]
             let mut info = mem::MaybeUninit::uninit().assume_init();
 
-            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            wrap_hresult((*self.duplication.0).AcquireNextFrame(
+                timeout.as_millis() as UINT,
+                &mut info,
+                &mut frame,
+            ))?;
             self.frame_state = FrameState::Acquired;
             let frame = ComPtr(frame);
 

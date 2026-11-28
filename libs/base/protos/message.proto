@@ -5,6 +5,8 @@ message EncodedVideoFrame {
   bytes data = 1;
   bool key = 2;
   int64 pts = 3;
+  // H.264 only: restore this many 0xff bytes and 0x80 after the trailing filler NAL header.
+  uint32 personal_h264_filler = 4;
 }
 
 message EncodedVideoFrames { repeated EncodedVideoFrame frames = 1; }
@@ -33,6 +35,8 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  // The controlled peer sends this on a new keyframe only to the mode requester.
+  uint64 personal_display_probe = 15;
 }
 
 message DisplayInfo {
@@ -700,7 +704,10 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
-  uint32 personal_bitrate_kbps = 20;
+  optional uint32 personal_bitrate_kbps = 20;
+  optional bool personal_data_saver = 21;
+  bool personal_h264_filler = 22;
+  optional bool personal_lan_high_bitrate = 23;
 }
 
 message TestDelay {
@@ -1003,6 +1010,15 @@ message PortForwardChannel {
   }
 }
 
+message PersonalSession {
+  string json = 1;
+}
+
+message PersonalMicFrame {
+  uint64 run = 1;
+  bytes opus = 2;
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1038,5 +1054,7 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    PersonalSession personal_session = 35;
+    PersonalMicFrame personal_mic_frame = 36;
   }
 }

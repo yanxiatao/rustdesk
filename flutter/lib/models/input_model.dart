@@ -14,10 +14,12 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
 import '../../models/model.dart';
+import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
+import '../utils/relative_mouse_accumulator.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
@@ -166,6 +168,13 @@ extension ToString on MouseButtons {
         return 'forward';
     }
   }
+}
+
+class _PendingMobileRelativeMove {
+  _PendingMobileRelativeMove(this.x, this.y);
+
+  int x;
+  int y;
 }
 
 class PointerEventToRust {
@@ -447,9 +456,11 @@ class InputModel {
   double _trackpadSpeedInner = kDefaultTrackpadSpeed / 100.0;
   var _trackpadScrollUnsent = Offset.zero;
 
-  // Mobile relative mouse delta accumulators (for slow/fine movements).
-  double _mobileDeltaRemainderX = 0.0;
-  double _mobileDeltaRemainderY = 0.0;
+  final _mobileRelativeMouseDelta = RelativeMouseAccumulator();
+  final _mobileRelativeMouseButtons = <MouseButtons>{};
+  Future<void> _pendingMobileMouse = Future.value();
+  _PendingMobileRelativeMove? _pendingMobileRelativeMove;
+  int _mobileRelativeMouseGeneration = 0;
 
   var _lastScale = 1.0;
 
@@ -459,6 +470,7 @@ class InputModel {
   // mouse
   final isPhysicalMouse = false.obs;
   int _lastButtons = 0;
+  int _mobileRelativePointerButtons = 0;
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
@@ -474,7 +486,7 @@ class InputModel {
 
   // Relative mouse mode (for games/3D apps).
   final relativeMouseMode = false.obs;
-  late final RelativeMouseModel _relativeMouse;
+  late RelativeMouseModel _relativeMouse;
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onRelativeMouseModeDisabled;
   // Disposer for the relativeMouseMode observer (to prevent memory leaks).
@@ -504,10 +516,16 @@ class InputModel {
 
   /// Check if the connected server supports relative mouse mode.
   bool get isRelativeMouseModeSupported => _relativeMouse.isSupported;
+  bool get isMobileRelativeMouseActive => isMobile && relativeMouseMode.value;
 
   InputModel(this.parent) {
     initSideButtonChannel();
     sessionId = parent.target!.sessionId;
+    initRelativeMouseMode();
+  }
+
+  void initRelativeMouseMode() {
+    if (_relativeMouseModeDisposer != null) return;
     _relativeMouse = RelativeMouseModel(
       sessionId: sessionId,
       enabled: relativeMouseMode,
@@ -519,7 +537,23 @@ class InputModel {
       getPointerInsideImage: () => _pointerInsideImage,
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
-    _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
+    _relativeMouse.onDisabled = () {
+      if (isMobile) {
+        _mobileRelativeMouseGeneration++;
+        _pendingMobileRelativeMove = null;
+        _mobileRelativeMouseDelta.reset();
+        _mobileRelativePointerButtons = 0;
+        _enqueueMobileRelativeMouse(() async {
+          final released = _mobileRelativeMouseButtons.toList();
+          _mobileRelativeMouseButtons.clear();
+          await Future.wait([
+            for (final button in released)
+              _sendMobileRelativeMouse({'type': 'up', 'buttons': button.value}),
+          ]);
+        });
+      }
+      onRelativeMouseModeDisabled?.call();
+    };
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
@@ -894,7 +928,15 @@ class InputModel {
     }
 
     bool isMobileAndMapMode = false;
-    if (isMobile) {
+    final legacyAndroidWindows =
+        isAndroid &&
+        peerPlatform == kPeerPlatformWindows &&
+        personalMode &&
+        !bind.sessionIsKeyboardModeSupported(
+          sessionId: sessionId,
+          mode: kKeyMapMode,
+        );
+    if (isMobile && !legacyAndroidWindows) {
       // Do not use map mode if mobile -> Android. Android does not support map mode for now.
       // Because simulating the physical key events(uhid) which requires root permission is not supported.
       if (peerPlatform != kPeerPlatformAndroid) {
@@ -1428,12 +1470,15 @@ class InputModel {
     if (parent.target?.closed == true) _localFlutterShortcuts.clear();
   }
 
+  void Function(Map<String, dynamic>)? addPersonalMouseModifiers;
+
   /// Modify the given modifier map [evt] based on current modifier key status.
   Map<String, dynamic> modify(Map<String, dynamic> evt) {
     if (ctrl) evt['ctrl'] = 'true';
     if (shift) evt['shift'] = 'true';
     if (alt) evt['alt'] = 'true';
     if (command) evt['command'] = 'true';
+    if (evt['type'] == kMouseEventTypeDown) addPersonalMouseModifiers?.call(evt);
     return evt;
   }
 
@@ -1450,6 +1495,20 @@ class InputModel {
   Future<void> sendMouse(String type, MouseButtons button) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
+    if (isMobileRelativeMouseActive) {
+      if (isViewOnly) return;
+      _pendingMobileRelativeMove = null;
+      final generation = _mobileRelativeMouseGeneration;
+      final message = modify({'type': type, 'buttons': button.value});
+      await _enqueueMobileRelativeMouse(() async {
+        if (type == 'down' && !_canSendMobileRelativeMouse(generation)) return;
+        final changed = type == 'down'
+            ? _mobileRelativeMouseButtons.add(button)
+            : _mobileRelativeMouseButtons.remove(button);
+        if (changed) await _sendMobileRelativeMouse(message);
+      });
+      return;
+    }
     await _sendMouseUnchecked(type, button);
   }
 
@@ -1485,6 +1544,7 @@ class InputModel {
   Future<void> moveMouse(double x, double y) async {
     if (!keyboardPerm) return;
     if (isViewCamera) return;
+    if (isMobileRelativeMouseActive) return;
     var x2 = x.toInt();
     var y2 = y.toInt();
     await bind.sessionSendMouse(
@@ -1492,31 +1552,89 @@ class InputModel {
         msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
   }
 
-  /// Send relative mouse movement for mobile clients (virtual joystick).
-  /// This method is for touch-based controls that want to send delta values.
-  /// Uses the 'move_relative' type which bypasses absolute position tracking.
-  ///
-  /// Accumulates fractional deltas to avoid losing slow/fine movements.
-  /// Only sends events when relative mouse mode is enabled and supported.
   Future<void> sendMobileRelativeMouseMove(double dx, double dy) async {
-    if (!keyboardPerm) return;
-    if (isViewCamera) return;
-    // Only send relative mouse events when relative mode is enabled and supported.
-    if (!isRelativeMouseModeSupported || !relativeMouseMode.value) return;
-    _mobileDeltaRemainderX += dx;
-    _mobileDeltaRemainderY += dy;
-    final x = _mobileDeltaRemainderX.truncate();
-    final y = _mobileDeltaRemainderY.truncate();
-    _mobileDeltaRemainderX -= x;
-    _mobileDeltaRemainderY -= y;
-    if (x == 0 && y == 0) return;
-    await bind.sessionSendMouse(
-        sessionId: sessionId,
-        msg: json.encode(modify({
-          'type': 'move_relative',
-          'x': '$x',
-          'y': '$y',
-        })));
+    if (!relativeMouseMode.value || (!isMobile && !isRelativeMouseModeSupported)) {
+      return;
+    }
+    if (!keyboardPerm || isViewCamera || (isMobile && isViewOnly)) return;
+    final delta = _mobileRelativeMouseDelta.add(dx, dy, maxDelta: 0);
+    if (delta == null) return;
+    if (!isMobile) {
+      await _sendMobileRelativeMouse(modify({
+        'type': 'move_relative',
+        'x': '${delta.x}',
+        'y': '${delta.y}',
+      }));
+      return;
+    }
+
+    final pending = _pendingMobileRelativeMove;
+    if (pending != null) {
+      pending.x += delta.x;
+      pending.y += delta.y;
+      return;
+    }
+    final move = _pendingMobileRelativeMove =
+        _PendingMobileRelativeMove(delta.x, delta.y);
+    final generation = _mobileRelativeMouseGeneration;
+    final modifiers = modify(<String, dynamic>{});
+    await _enqueueMobileRelativeMouse(() async {
+      if (identical(_pendingMobileRelativeMove, move)) {
+        _pendingMobileRelativeMove = null;
+      }
+      if (!_canSendMobileRelativeMouse(generation)) return;
+      if (move.x == 0 && move.y == 0) return;
+      await _sendMobileRelativeMouse({
+        ...modifiers,
+        'type': 'move_relative',
+        'x': '${move.x.clamp(-kMaxRelativeMouseDelta, kMaxRelativeMouseDelta)}',
+        'y': '${move.y.clamp(-kMaxRelativeMouseDelta, kMaxRelativeMouseDelta)}',
+      });
+    });
+  }
+
+  bool _canSendMobileRelativeMouse(int generation) =>
+      generation == _mobileRelativeMouseGeneration &&
+      isMobileRelativeMouseActive &&
+      keyboardPerm &&
+      !isViewCamera &&
+      !isViewOnly;
+
+  Future<void> _sendMobileRelativeMouse(Map<String, dynamic> event) =>
+      bind.sessionSendMouse(sessionId: sessionId, msg: json.encode(event));
+
+  Future<void> _enqueueMobileRelativeMouse(Future<void> Function() send) {
+    // Button changes separate motion batches and are sent in gesture order.
+    _pendingMobileMouse = _pendingMobileMouse.then((_) => send()).catchError(
+        (Object error, StackTrace stackTrace) {
+      debugPrint(
+          'Failed to send mobile relative mouse input: $error\n$stackTrace');
+    });
+    return _pendingMobileMouse;
+  }
+
+  void _updateMobileRelativePointerButtons(int buttons) {
+    final changed = _mobileRelativePointerButtons ^ buttons;
+    _mobileRelativePointerButtons = buttons;
+    const mapping = {
+      kPrimaryMouseButton: MouseButtons.left,
+      kSecondaryMouseButton: MouseButtons.right,
+      kMiddleMouseButton: MouseButtons.wheel,
+      kBackMouseButton: MouseButtons.back,
+      kForwardMouseButton: MouseButtons.forward,
+    };
+    for (final entry in mapping.entries) {
+      if (changed & entry.key != 0) {
+        sendMouse(buttons & entry.key != 0 ? 'down' : 'up', entry.value);
+      }
+    }
+  }
+
+  void onPointCancelImage(PointerCancelEvent event) {
+    if (isMobileRelativeMouseActive &&
+        event.kind == ui.PointerDeviceKind.mouse) {
+      _updateMobileRelativePointerButtons(0);
+    }
   }
 
   /// Update the pointer lock center position based on current window frame.
@@ -1622,6 +1740,10 @@ class InputModel {
 
     if (!isPhysicalMouse.value) {
       isPhysicalMouse.value = true;
+    }
+    if (isMobileRelativeMouseActive) {
+      sendMobileRelativeMouseMove(e.delta.dx, e.delta.dy);
+      return;
     }
     if (isPhysicalMouse.value) {
       if (!_relativeMouse.handleRelativeMouseMove(e.localPosition)) {
@@ -1863,7 +1985,9 @@ class InputModel {
     if (isPhysicalMouse.value) {
       // In relative mouse mode, send button events without position.
       // Use _relativeMouse.enabled.value consistently with the guard above.
-      if (_relativeMouse.enabled.value) {
+      if (isMobileRelativeMouseActive) {
+        _updateMobileRelativePointerButtons(e.buttons);
+      } else if (_relativeMouse.enabled.value) {
         _relativeMouse
             .sendRelativeMouseButton(_getMouseEvent(e, _kMouseEventDown));
       } else {
@@ -1883,6 +2007,11 @@ class InputModel {
     }
 
     if (e.kind != ui.PointerDeviceKind.mouse) return;
+    if (isMobileRelativeMouseActive) {
+      _updateMobileRelativePointerButtons(
+          e.buttons == _mobileRelativePointerButtons ? 0 : e.buttons);
+      return;
+    }
     if (isPhysicalMouse.value) {
       // In relative mouse mode, send button events without position.
       // Use _relativeMouse.enabled.value consistently with the guard above.
@@ -1900,6 +2029,11 @@ class InputModel {
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
+    if (isMobileRelativeMouseActive) {
+      _updateMobileRelativePointerButtons(e.buttons);
+      sendMobileRelativeMouseMove(e.delta.dx, e.delta.dy);
+      return;
+    }
 
     if (_relativeMouse.enabled.value) {
       _relativeMouse.updatePointerRegionTopLeftGlobal(e);

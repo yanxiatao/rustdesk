@@ -63,6 +63,10 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
+if("$ENV{RUSTDESK_PERSONAL_BUILD}" STREQUAL "1")
+  set(RUSTDESK_PERSONAL_BRANDING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../personal/branding")
+endif()
+
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
@@ -115,6 +119,14 @@ install(CODE "
   " COMPONENT Runtime)
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
+
+if(RUSTDESK_PERSONAL_BRANDING_DIR)
+  set(PERSONAL_ASSET_DIR "${INSTALL_BUNDLE_DATA_DIR}/${FLUTTER_ASSET_DIR_NAME}/assets")
+  install(FILES "${RUSTDESK_PERSONAL_BRANDING_DIR}/app-icon.png"
+    DESTINATION "${PERSONAL_ASSET_DIR}" RENAME icon.png COMPONENT Runtime)
+  install(FILES "${RUSTDESK_PERSONAL_BRANDING_DIR}/app-icon.ico"
+    DESTINATION "${PERSONAL_ASSET_DIR}" RENAME icon.ico COMPONENT Runtime)
+endif()
 
 # Install the AOT library on non-Debug builds only.
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

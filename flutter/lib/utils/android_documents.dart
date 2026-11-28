@@ -18,6 +18,12 @@ class AndroidDocuments {
     return path.replaceFirst(RegExp(r'^/@rustdesk/tree/[^/]+/'), '');
   }
 
+  static Future<void> openFile(String path) async {
+    final opened = await gFFI.invokeMethodWithResult<bool>(
+        'document_view', {'path': path});
+    if (opened != true) throw StateError('Document viewer did not open');
+  }
+
   static Future<Map<String, dynamic>?> selectFolder({bool share = false}) async {
     gFFI.ffiModel.beginAndroidDocumentPicker();
     try {

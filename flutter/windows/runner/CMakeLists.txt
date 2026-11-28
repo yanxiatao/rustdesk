@@ -28,6 +28,11 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MINOR=${FLUTT
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_PATCH=${FLUTTER_VERSION_PATCH}")
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTTER_VERSION_BUILD}")
 
+if(RUSTDESK_PERSONAL_BRANDING_DIR)
+  target_compile_definitions(${BINARY_NAME} PRIVATE
+    "RUSTDESK_PERSONAL_ICON=\"${RUSTDESK_PERSONAL_BRANDING_DIR}/app-icon.ico\"")
+endif()
+
 # Disable Windows macros that collide with C++ standard library functions.
 target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 

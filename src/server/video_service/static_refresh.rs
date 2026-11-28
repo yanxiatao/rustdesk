@@ -1,4 +1,6 @@
 use super::{GenericService, VideoFrameController, VideoSource};
+#[cfg(feature = "personal")]
+use super::DataSaver;
 use base::message_proto::Message;
 use hbb_common::{bail, ResultType};
 use scrap::{
@@ -66,6 +68,8 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
     pub(super) vpx_no_output: bool,
+    #[cfg(feature = "personal")]
+    pub(super) sent_bytes: u64,
 }
 
 pub(super) struct StaticRefresh<'a> {
@@ -85,6 +89,10 @@ pub(super) struct StaticRefresh<'a> {
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
+    #[cfg(feature = "personal")]
+    save_data: DataSaver,
+    #[cfg(feature = "personal")]
+    saver_repeat_limit: Option<usize>,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -121,6 +129,30 @@ impl<'a> StaticRefresh<'a> {
             },
             _ => HardwareBackend::Other,
         };
+        #[cfg(feature = "personal")]
+        let saver_repeat_limit = match (codec_format, encoder_config) {
+            (CodecFormat::VP8 | CodecFormat::VP9, EncoderCfg::VPX(_)) => Some(12),
+            #[cfg(feature = "hwcodec")]
+            (CodecFormat::H264, EncoderCfg::HWRAM(config)) if config.name == "h264_nvenc" => {
+                Some(30)
+            }
+            #[cfg(feature = "hwcodec")]
+            (CodecFormat::H265, EncoderCfg::HWRAM(config)) if config.name == "hevc_nvenc" => {
+                Some(34)
+            }
+            #[cfg(all(windows, feature = "vram"))]
+            (codec, EncoderCfg::VRAM(config))
+                if config.feature.driver == scrap::vram::Driver::FFMPEG
+                    && config.feature.vendor == scrap::vram::Driver::NV =>
+            {
+                match codec {
+                    CodecFormat::H264 => Some(30),
+                    CodecFormat::H265 => Some(34),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         Self {
             source,
             codec_format,
@@ -138,6 +170,10 @@ impl<'a> StaticRefresh<'a> {
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
+            #[cfg(feature = "personal")]
+            save_data: DataSaver::Off,
+            #[cfg(feature = "personal")]
+            saver_repeat_limit,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
@@ -178,6 +214,18 @@ impl<'a> StaticRefresh<'a> {
         }
     }
 
+    #[cfg(feature = "personal")]
+    pub(super) fn set_data_saver(&mut self, mode: DataSaver) {
+        self.save_data = mode;
+    }
+
+    #[cfg(feature = "personal")]
+    pub(super) fn supports_h264_filler(&self) -> bool {
+        self.source.is_monitor()
+            && self.codec_format == CodecFormat::H264
+            && self.hardware_backend == HardwareBackend::Nvenc
+    }
+
     pub(super) fn try_encode(
         &mut self,
         yuv: &[u8],
@@ -194,6 +242,18 @@ impl<'a> StaticRefresh<'a> {
             quality,
             self.hardware_backend,
         ));
+        let repeat_limit = self.repeat_output_limit;
+        #[cfg(feature = "personal")]
+        let repeat_limit = match (self.save_data, self.saver_repeat_limit) {
+            (DataSaver::Balanced, Some(limit)) if quality == BR_BALANCED => repeat_limit.min(limit),
+            // A lower encoder ratio needs more refinement to recover the final text frame.
+            (DataSaver::Balanced, Some(_))
+                if self.codec_format == CodecFormat::VP9 && (0.4..BR_SPEED).contains(&quality) =>
+            {
+                repeat_limit.min(32)
+            }
+            _ => repeat_limit,
+        };
         if !self.source.is_monitor()
             || self.codec_format == CodecFormat::AV1
             || !self.source_ready
@@ -203,7 +263,7 @@ impl<'a> StaticRefresh<'a> {
                     CodecFormat::VP8 | CodecFormat::VP9 | CodecFormat::AV1
                 ))
             || self.repeat_no_outputs >= MAX_REPEAT_NO_OUTPUTS
-            || self.repeat_output_counter >= self.repeat_output_limit
+            || self.repeat_output_counter >= repeat_limit
             || {
                 #[cfg(not(test))]
                 let elapsed = self.last_encode.elapsed();
@@ -283,7 +343,18 @@ impl<'a> StaticRefresh<'a> {
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, self.width, self.height));
+            #[cfg(feature = "personal")]
+            let (send_conn_ids, message_size) = super::send_budgeted_video_frame(
+                self.sp,
+                msg,
+                self.save_data != DataSaver::Off && self.supports_h264_filler(),
+            );
+            #[cfg(not(feature = "personal"))]
             let send_conn_ids = self.sp.send_video_frame(msg);
+            #[cfg(feature = "personal")]
+            if !send_conn_ids.is_empty() {
+                frame_controller.byte_budget.charge(message_size);
+            }
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
         }
@@ -407,6 +478,42 @@ mod tests {
                 &mut VideoFrameController::new(0),
             )
             .unwrap();
+    }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn balanced_data_saver_bounds_the_static_tail_and_can_restore_normal_refinement() {
+        let sp = GenericService::new("static-refresh-saver-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(VideoSource::Monitor, CodecFormat::VP9, &sp, &recorder, 0, 1, 1);
+        let calls = Rc::new(Cell::new(0));
+        let period = Duration::from_millis(100);
+        let mut encoder = Encoder {
+            codec: Box::new(CountingEncoder(Rc::clone(&calls))),
+        };
+        let mut controller = VideoFrameController::new(0);
+        for (quality, limit) in [(BR_BALANCED, 12), (0.4, 32)] {
+            let mut attempt = |refresh: &mut StaticRefresh<'_>| {
+                refresh.elapsed_since_encode = period;
+                refresh
+                    .try_encode(
+                        &[1], period, quality, Instant::now(), 0, &mut encoder, &mut controller,
+                    )
+                    .unwrap();
+            };
+            calls.set(0);
+            refresh.set_data_saver(DataSaver::Balanced);
+            refresh.on_frame(&EncodeInput::YUV(&[1]));
+            refresh.on_encoded(true);
+            for _ in 0..40 {
+                attempt(&mut refresh);
+            }
+            assert_eq!(calls.get(), limit);
+
+            refresh.set_data_saver(DataSaver::FullRefinement);
+            attempt(&mut refresh);
+            assert_eq!(calls.get(), limit + 1);
+        }
     }
 
     #[test]

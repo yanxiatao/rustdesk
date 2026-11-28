@@ -131,6 +131,61 @@ pub enum EncodingUpdate {
 }
 
 impl Encoder {
+    #[cfg(all(windows, feature = "hwcodec"))]
+    pub fn supports_nvenc_fps(config: &EncoderCfg) -> bool {
+        match config {
+            EncoderCfg::HWRAM(config) => config.name == "hevc_nvenc",
+            #[cfg(feature = "vram")]
+            EncoderCfg::VRAM(config) => {
+                config.feature.driver == Driver::FFMPEG
+                    && config.feature.vendor == Driver::NV
+                    && config.feature.data_format == hwcodec::common::DataFormat::H265
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(all(windows, feature = "hwcodec"))]
+    pub fn new_with_nvenc_fps(
+        config: EncoderCfg,
+        i444: bool,
+        nominal_fps: u32,
+    ) -> ResultType<Encoder> {
+        if nominal_fps == 0 || nominal_fps > i32::MAX as u32 {
+            bail!("invalid nominal NVENC frame rate: {nominal_fps}");
+        }
+        let framerate = nominal_fps as i32;
+        if framerate == DEFAULT_FPS || !Self::supports_nvenc_fps(&config) {
+            return Self::new(config, i444);
+        }
+        match config {
+            EncoderCfg::HWRAM(config) => {
+                log::info!("new NVENC RAM encoder: {config:?}, nominal FPS: {framerate}");
+                HwRamEncoder::new_with_framerate(config, framerate)
+                    .map(|codec| Self { codec: Box::new(codec) })
+                    .map_err(|error| {
+                        log::error!("new NVENC RAM encoder failed: {error:?}, clear config");
+                        HwCodecConfig::clear(false, true);
+                        *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                        error
+                    })
+            }
+            #[cfg(feature = "vram")]
+            EncoderCfg::VRAM(config) => {
+                log::info!("new NVENC VRAM encoder: {config:?}, nominal FPS: {framerate}");
+                VRamEncoder::new_with_framerate(config, framerate)
+                    .map(|codec| Self { codec: Box::new(codec) })
+                    .map_err(|error| {
+                        log::error!("new NVENC VRAM encoder failed: {error:?}, clear config");
+                        HwCodecConfig::clear(true, true);
+                        *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                        error
+                    })
+            }
+            _ => Self::new(config, i444),
+        }
+    }
+
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
         match config {
@@ -401,22 +456,16 @@ impl Encoder {
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
-        let decodings = PEER_DECODINGS.lock().unwrap().clone();
-        let prefer_i444 = decodings
-            .iter()
-            .all(|d| d.1.prefer_chroma == Chroma::I444.into());
-        let i444_useable = match config {
-            EncoderCfg::VPX(vpx) => match vpx.codec {
-                VpxVideoCodecId::VP8 => false,
-                VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
-            },
-            EncoderCfg::AOM(_) => decodings.iter().all(|d| d.1.i444.av1),
-            #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => false,
-            #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => false,
+        let supports: fn(&CodecAbility) -> bool = match config {
+            EncoderCfg::VPX(vpx) if matches!(vpx.codec, VpxVideoCodecId::VP9) => |codec| codec.vp9,
+            EncoderCfg::AOM(_) => |codec| codec.av1,
+            _ => return false,
         };
-        prefer_i444 && i444_useable && !decodings.is_empty()
+        let decodings = PEER_DECODINGS.lock().unwrap();
+        !decodings.is_empty()
+            && decodings.values().all(|decoder| {
+                decoder.prefer_chroma == Chroma::I444.into() && supports(&decoder.i444)
+            })
     }
 }
 
@@ -623,8 +672,31 @@ impl Decoder {
         self.format
     }
 
+    #[cfg(all(target_os = "android", feature = "hwcodec"))]
+    pub fn android_decoder_name(&self) -> String {
+        match self.format {
+            CodecFormat::H264 => self.h264_ram.as_ref().map(|decoder| decoder.info.name.clone()),
+            CodecFormat::H265 => self.h265_ram.as_ref().map(|decoder| decoder.info.name.clone()),
+            CodecFormat::VP8 => Some("libvpx VP8".to_owned()),
+            CodecFormat::VP9 => Some("libvpx VP9".to_owned()),
+            CodecFormat::AV1 => Some("libaom AV1".to_owned()),
+            _ => None,
+        }.unwrap_or_else(|| format!("{:?} decoder unavailable", self.format))
+    }
+
     pub fn valid(&self) -> bool {
         self.valid
+    }
+
+    #[cfg(all(target_os = "android", feature = "hwcodec"))]
+    pub fn decode_h265_for_render(
+        &mut self,
+        frames: &EncodedVideoFrames,
+    ) -> ResultType<Option<DecodedRamFrame>> {
+        let Some(decoder) = self.h265_ram.as_mut() else {
+            bail!("H.265 RAM decoder not available");
+        };
+        decoder.decode_owned(frames)
     }
 
     // rgb [in/out] fmt and stride must be set in ImageRgb

@@ -307,8 +307,30 @@ pub fn forget_password(id: String) {
     c.store(&id);
 }
 
+pub(crate) fn load_peer_config(id: &str) -> PeerConfig {
+    #[cfg(feature = "personal")]
+    let is_new = !PeerConfig::exists(id);
+    let config = PeerConfig::load(id);
+    #[cfg(feature = "personal")]
+    if is_new {
+        // PeerConfig::default seeds custom-fps even when the user never set it.
+        let mut config = config;
+        config.options.remove(keys::OPTION_CUSTOM_FPS);
+        return config;
+    }
+    config
+}
+
 #[inline]
 pub fn get_peer_option(id: String, name: String) -> String {
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    if name == crate::personal::DATA_SAVER_OPTION {
+        return crate::client::LoginConfigHandler::mobile_saver_preference(&load_peer_config(&id)).to_owned();
+    }
+    #[cfg(feature = "personal")]
+    if name == keys::OPTION_CUSTOM_FPS {
+        return crate::client::LoginConfigHandler::effective_personal_fps(&load_peer_config(&id));
+    }
     let c = PeerConfig::load(&id);
     c.options.get(&name).unwrap_or(&"".to_owned()).to_owned()
 }
@@ -323,7 +345,7 @@ pub fn get_peer_flutter_option(id: String, name: String) -> String {
 #[inline]
 #[cfg(feature = "flutter")]
 pub fn set_peer_flutter_option(id: String, name: String, value: String) {
-    let mut c = PeerConfig::load(&id);
+    let mut c = load_peer_config(&id);
     if value.is_empty() {
         c.ui_flutter.remove(&name);
     } else {
@@ -334,7 +356,7 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
-    let mut c = PeerConfig::load(&id);
+    let mut c = load_peer_config(&id);
     if value.is_empty() {
         c.options.remove(&name);
     } else {

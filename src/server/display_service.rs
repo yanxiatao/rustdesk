@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &'static str = "display";
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 const DUMMY_DISPLAY_SIDE_MAX_SIZE: usize = 1024;
 
 struct ChangedResolution {
@@ -589,10 +589,18 @@ pub fn set_last_changed_resolution(display_name: &str, original: (i32, i32), cha
 #[inline]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn restore_resolutions() {
-    for (name, res) in CHANGED_RESOLUTIONS.read().unwrap().iter() {
+    #[cfg(all(windows, feature = "personal"))]
+    let changed_resolutions = std::mem::take(&mut *CHANGED_RESOLUTIONS.write().unwrap());
+    #[cfg(not(all(windows, feature = "personal")))]
+    let changed_resolutions = CHANGED_RESOLUTIONS.read().unwrap();
+    for (name, res) in changed_resolutions.iter() {
         let (w, h) = res.original;
         log::info!("Restore resolution of display '{}' to ({}, {})", name, w, h);
-        if let Err(e) = crate::platform::change_resolution(name, w as _, h as _) {
+        #[cfg(all(windows, feature = "personal"))]
+        use virtual_display_manager::personal_display::restore_normal_resolution as restore;
+        #[cfg(not(all(windows, feature = "personal")))]
+        use crate::platform::change_resolution as restore;
+        if let Err(e) = restore(name, w as _, h as _) {
             log::error!(
                 "Failed to restore resolution of display '{}' to ({},{}): {}",
                 name,
@@ -602,8 +610,11 @@ pub fn restore_resolutions() {
             );
         }
     }
-    // Can be cleared because restore resolutions is called when there is no client connected.
-    CHANGED_RESOLUTIONS.write().unwrap().clear();
+    #[cfg(not(all(windows, feature = "personal")))]
+    {
+        drop(changed_resolutions);
+        CHANGED_RESOLUTIONS.write().unwrap().clear();
+    }
 }
 
 #[inline]
@@ -638,7 +649,7 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
     };
     pi.displays = displays.clone();
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     if crate::platform::is_installed() {
         let m = crate::virtual_display_manager::get_platform_additions();
         pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
@@ -741,10 +752,10 @@ pub(super) fn get_original_resolution(
     w: usize,
     h: usize,
 ) -> MessageField<Resolution> {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     let is_rustdesk_virtual_display =
         crate::virtual_display_manager::rustdesk_idd::is_virtual_display(&display_name);
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, not(feature = "personal"))))]
     let is_rustdesk_virtual_display = false;
     Some(if is_rustdesk_virtual_display {
         Resolution {
@@ -906,9 +917,9 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
             return Ok((displays, primary_display_idx));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(any(not(windows), feature = "personal"))]
     let displays = display_service::try_get_displays();
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     let displays = display_service::try_get_displays_add_amyuni_headless();
     let displays = displays?;
     let primary_display_idx = get_primary_2(&displays);
@@ -916,6 +927,153 @@ pub async fn update_get_sync_displays_on_login() -> ResultType<(Vec<DisplayInfo>
     let primary_display_idx =
         normalize_primary_display_idx(primary_display_idx, sync_displays.len());
     Ok((sync_displays, primary_display_idx))
+}
+
+#[cfg(all(windows, feature = "personal"))]
+pub(super) async fn update_get_personal_sync_displays_on_login(
+    wake_primary: bool,
+) -> ResultType<(Vec<DisplayInfo>, usize, bool)> {
+    tokio::task::spawn_blocking(move || personal_login_displays(wake_primary)).await?
+}
+
+#[cfg(all(windows, feature = "personal"))]
+fn personal_login_displays(wake_primary: bool) -> ResultType<(Vec<DisplayInfo>, usize, bool)> {
+    use crate::platform::windows::{is_physical_console_session, personal_virtual_display_driver};
+    use virtual_display_manager::personal_display::{
+        active_vdd_name, ensure_headless_display, HeadlessProbeFailed,
+    };
+
+    let mut displays = Display::all()?;
+    let is_console = is_physical_console_session() == Some(true);
+    let supported = personal_virtual_display_driver::supported();
+    let has_capture_display = displays.iter().any(is_capture_display_available);
+    let (headless_name, can_wake_screen) = if is_console && supported {
+        match ensure_headless_display() {
+            Ok(name) => {
+                let can_wake_screen = name.is_none();
+                (name, can_wake_screen)
+            }
+            Err(err) if err.is::<HeadlessProbeFailed>() && has_capture_display => {
+                hbb_common::throttled_log!(
+                    Duration::from_secs(60),
+                    warn,
+                    "Windows display topology probe failed, using the capture enumeration: {err:#}"
+                );
+                (None, false)
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        (None, is_console)
+    };
+    let primary_display_idx = if let Some(name) = headless_name {
+        // CCD can report the source before the capture enumeration sees it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            displays = Display::all()?;
+            if let Some(index) = headless_capture_index(displays.iter().map(Display::name), &name)
+                .filter(|&index| is_capture_display_available(&displays[index]))
+            {
+                break index;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("Windows 已启用高刷虚拟屏，但抓屏设备尚未识别到 {name}，请重连");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        if !has_capture_display {
+            displays = Display::all()?;
+        }
+        if !displays.iter().any(is_capture_display_available) {
+            if is_console && !supported {
+                personal_virtual_display_driver::ensure_ready()?;
+            }
+            bail!("Windows 当前会话没有可供远控的显示器");
+        }
+        get_primary_2(&displays)
+    };
+    let can_wake_screen = wake_primary
+        && can_wake_screen
+        && displays.get(primary_display_idx).is_some_and(|primary| {
+            can_wake_personal_display(&primary.name(), supported, active_vdd_name)
+        });
+    Ok((
+        update_sync_displays(&displays),
+        primary_display_idx,
+        can_wake_screen,
+    ))
+}
+
+#[cfg(all(windows, feature = "personal"))]
+fn can_wake_personal_display(
+    selected: &str,
+    vdd_supported: bool,
+    active_vdd: impl FnOnce() -> ResultType<Option<String>>,
+) -> bool {
+    if !vdd_supported {
+        return true;
+    }
+    match active_vdd() {
+        Ok(Some(name)) => !name.eq_ignore_ascii_case(selected),
+        Ok(None) => true,
+        Err(error) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60), warn,
+                "Cannot identify the primary display for screen wake: {error:#}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "personal"))]
+fn is_capture_display_available(display: &Display) -> bool {
+    display.is_online() && display.width() > 0 && display.height() > 0
+}
+
+#[cfg(all(windows, feature = "personal"))]
+fn headless_capture_index(
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+    expected: &str,
+) -> Option<usize> {
+    names
+        .into_iter()
+        .position(|name| name.as_ref().eq_ignore_ascii_case(expected))
+}
+
+#[cfg(all(test, windows, feature = "personal"))]
+mod personal_login_tests {
+    use super::{can_wake_personal_display, headless_capture_index};
+
+    #[test]
+    fn only_the_physical_target_can_wake_a_mixed_desktop() {
+        let vdd = r"\\.\DISPLAY2";
+        assert!(!can_wake_personal_display(vdd, true, || Ok(Some(vdd.into()))));
+        assert!(can_wake_personal_display(
+            r"\\.\DISPLAY1",
+            true,
+            || Ok(Some(vdd.into()))
+        ));
+    }
+
+    #[test]
+    fn physical_primary_wakes_without_virtual_display_support() {
+        assert!(can_wake_personal_display(r"\\.\DISPLAY1", false, || {
+            panic!("legacy Windows must not query the virtual display driver")
+        }));
+    }
+
+    #[test]
+    fn headless_login_selects_the_activated_driver_output_when_capture_can_see_it() {
+        let activated = r"\\.\DISPLAY2";
+        let stale_display = r"\\.\DISPLAY1";
+        assert_eq!(headless_capture_index([stale_display], activated), None);
+        assert_eq!(
+            headless_capture_index([stale_display, r"\\.\Display2"], activated),
+            Some(1)
+        );
+    }
 }
 
 #[inline]
@@ -934,7 +1092,7 @@ pub fn get_primary_2(all: &Vec<Display>) -> usize {
 }
 
 #[inline]
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 fn no_displays(displays: &Vec<Display>) -> bool {
     let display_len = displays.len();
     if display_len == 0 {
@@ -959,13 +1117,13 @@ fn no_displays(displays: &Vec<Display>) -> bool {
 }
 
 #[inline]
-#[cfg(not(windows))]
+#[cfg(any(not(windows), feature = "personal"))]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
     Ok(Display::all()?)
 }
 
 #[inline]
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 pub fn try_get_displays() -> ResultType<Vec<Display>> {
     try_get_displays_(false)
 }
@@ -975,13 +1133,13 @@ pub fn try_get_displays() -> ResultType<Vec<Display>> {
 // So when using amyuni idd, we only add a virtual display for headless if it is required.
 // eg. when the client is connecting.
 #[inline]
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
     try_get_displays_(true)
 }
 
 #[inline]
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
     let mut displays = Display::all()?;
 

@@ -95,6 +95,10 @@ pub use super::lang::*;
 
 mod login_method;
 
+#[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+mod android_video;
+#[cfg(all(target_os = "android", feature = "personal", feature = "flutter"))]
+pub(crate) mod android_surface;
 #[cfg(not(target_os = "linux"))]
 mod audio_playback;
 #[cfg(target_os = "windows")]
@@ -105,6 +109,8 @@ mod audio_state_tests;
 pub mod file_trait;
 pub mod helper;
 pub mod io_loop;
+#[cfg(all(target_os = "android", feature = "personal"))]
+mod personal_stream;
 pub mod screenshot;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
@@ -2729,12 +2735,58 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        self.handle_frame_inner(
+            vf,
+            pixelbuffer,
+            chroma,
+            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+            None,
+        )
+    }
+
+    #[inline]
+    fn handle_frame_inner(
+        &mut self,
+        vf: VideoFrame,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+        renderer: Option<&android_video::Renderer>,
+    ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
         match &vf.union {
             Some(frame) => {
+                #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                let parallel = renderer.zip(match frame {
+                    video_frame::Union::H265s(frames) => Some(frames),
+                    _ => None,
+                });
+                #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                let res = if let Some((renderer, frames)) = parallel {
+                    *chroma = Some(Chroma::I420);
+                    self.decoder
+                        .decode_h265_for_render(frames)
+                        .and_then(|decoded| {
+                            let Some(decoded) = decoded else {
+                                return Ok(false);
+                            };
+                            (self.rgb.w, self.rgb.h) = decoded.dimensions();
+                            renderer.render(vf.display as _, decoded)?;
+                            Ok(true)
+                        })
+                } else {
+                    self.decoder.handle_video_frame(
+                        frame,
+                        &mut self.rgb,
+                        &mut self.texture,
+                        pixelbuffer,
+                        chroma,
+                    )
+                };
+                #[cfg(not(all(target_os = "android", feature = "personal", feature = "hwcodec")))]
                 let res = self.decoder.handle_video_frame(
                     frame,
                     &mut self.rgb,
@@ -2913,6 +2965,8 @@ pub struct LoginConfigHandler {
     pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    pub(crate) personal_stream_settings: Option<crate::personal::stream_policy::StreamSettings>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub selected_windows_session_id: Option<u32>,
@@ -3088,7 +3142,7 @@ impl LoginConfigHandler {
     /// Load [`PeerConfig`].
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        crate::ui_interface::load_peer_config(&self.id)
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3109,6 +3163,12 @@ impl LoginConfigHandler {
     /// * `v` - value of option
     pub fn set_option(&mut self, k: String, v: String) {
         let mut config = self.load_config();
+        #[cfg(all(target_os = "android", feature = "personal"))]
+        if k == crate::personal::DATA_SAVER_OPTION && v.is_empty() {
+            config.options.remove(&k);
+            self.save_config(config);
+            return;
+        }
         if v == self.get_option(&k) {
             return;
         }
@@ -3418,8 +3478,27 @@ impl LoginConfigHandler {
         }
         let q = self.image_quality.clone();
         #[cfg(feature = "personal")]
-        if let Some(bitrate) = self.options.get("personal-bitrate-mbps").and_then(|value| value.parse::<u32>().ok()) {
-            msg.personal_bitrate_kbps = bitrate.min(500) * 1000;
+        {
+            if self.conn_type == ConnType::DEFAULT_CONN {
+                msg.personal_bitrate_kbps = self
+                    .options
+                    .get("personal-bitrate-mbps")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|bitrate| (1..=500).contains(bitrate))
+                    .map(|bitrate| bitrate * 1000);
+                msg.personal_data_saver = Some(
+                    self.get_option(crate::personal::DATA_SAVER_OPTION) == "Y",
+                );
+                msg.personal_h264_filler = true;
+                #[cfg(target_os = "android")]
+                if let Some(settings) = self.personal_stream_settings {
+                    settings.write_option(&mut msg);
+                }
+            }
+            let manual_fps = self.personal_profile_fps()
+                .map(|fps| fps.min(crate::personal::LEGACY_VIDEO_FPS));
+            msg.custom_fps = manual_fps.unwrap_or(30);
+            *self.custom_fps.lock().unwrap() = manual_fps.map(|fps| fps as usize);
         }
         if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
@@ -3436,7 +3515,7 @@ impl LoginConfigHandler {
                 quality
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
+            #[cfg(all(feature = "flutter", not(feature = "personal")))]
             if let Some(custom_fps) = self.options.get("custom-fps") {
                 let mut custom_fps = custom_fps.parse().unwrap_or(30);
                 if !allow_more && custom_fps > 30 {
@@ -3627,6 +3706,59 @@ impl LoginConfigHandler {
         self.save_config(config);
     }
 
+    #[cfg(feature = "personal")]
+    fn parse_personal_video_fps(value: &str) -> Option<i32> {
+        value.parse().ok().filter(|fps| (5..=crate::personal::MAX_VIDEO_FPS).contains(fps))
+    }
+
+    #[cfg(feature = "personal")]
+    fn configured_personal_fps(config: &PeerConfig) -> Option<i32> {
+        if let Some(value) = config.options.get(keys::OPTION_CUSTOM_FPS) {
+            return Self::parse_personal_video_fps(value);
+        }
+        let defaults = hbb_common::config::UserDefaultConfig::load();
+        let fps = defaults.get(crate::personal::DEFAULT_VIDEO_FPS_OPTION);
+        Self::parse_personal_video_fps(&fps).or_else(|| {
+            // The legacy Flutter slider stored whole frame rates as doubles.
+            defaults.get_configured(keys::OPTION_CUSTOM_FPS)?
+                .parse::<f64>()
+                .ok()
+                .filter(|fps| (5.0..=120.0).contains(fps) && fps.fract() == 0.0)
+                .map(|fps| fps as i32)
+        })
+    }
+
+    #[cfg(feature = "personal")]
+    pub(crate) fn effective_personal_fps(config: &PeerConfig) -> String {
+        Self::configured_personal_fps(config).unwrap_or(30).to_string()
+    }
+
+    #[cfg(all(feature = "personal", any(target_os = "android", test)))]
+    pub(crate) fn mobile_saver_preference(config: &PeerConfig) -> &str {
+        match config.options.get(crate::personal::DATA_SAVER_OPTION).map(String::as_str) {
+            // The former session toggle persisted an explicit off as an empty value.
+            Some("") => "N",
+            Some(value) => value,
+            None => "",
+        }
+    }
+
+    #[cfg(feature = "personal")]
+    pub fn personal_profile_fps(&self) -> Option<i32> {
+        Self::configured_personal_fps(&self.config)
+    }
+
+    #[cfg(feature = "personal")]
+    pub(crate) fn personal_peer_max_fps(&self) -> i32 {
+        self.peer_info
+            .as_ref()
+            .and_then(|info| serde_json::from_str::<serde_json::Value>(&info.platform_additions).ok())
+            .and_then(|options| options.get("personal_max_fps")?.as_i64())
+            .and_then(|value| i32::try_from(value).ok())
+            .filter(|fps| (5..=crate::personal::MAX_VIDEO_FPS).contains(fps))
+            .unwrap_or(crate::personal::LEGACY_VIDEO_FPS)
+    }
+
     /// Create a [`Message`] for saving custom fps.
     ///
     /// # Arguments
@@ -3634,6 +3766,10 @@ impl LoginConfigHandler {
     /// * `fps` - The given fps.
     /// * `save_config` - Save the config.
     pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
+        #[cfg(feature = "personal")]
+        let requested_fps = fps;
+        #[cfg(feature = "personal")]
+        let fps = fps.min(self.personal_peer_max_fps());
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             custom_fps: fps,
@@ -3643,9 +3779,11 @@ impl LoginConfigHandler {
         msg_out.set_misc(misc);
         if save_config {
             let mut config = self.load_config();
+            #[cfg(feature = "personal")]
+            let fps = requested_fps;
             config
                 .options
-                .insert("custom-fps".to_owned(), fps.to_string());
+                .insert(keys::OPTION_CUSTOM_FPS.to_owned(), fps.to_string());
             self.save_config(config);
         }
         *self.custom_fps.lock().unwrap() = Some(fps as _);
@@ -3653,6 +3791,14 @@ impl LoginConfigHandler {
     }
 
     pub fn get_option(&self, k: &str) -> String {
+        #[cfg(all(target_os = "android", feature = "personal"))]
+        if k == crate::personal::DATA_SAVER_OPTION {
+            return Self::mobile_saver_preference(&self.config).to_owned();
+        }
+        #[cfg(feature = "personal")]
+        if k == keys::OPTION_CUSTOM_FPS {
+            return Self::effective_personal_fps(&self.config);
+        }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
         } else {
@@ -4037,6 +4183,8 @@ pub fn start_video_thread<F, T>(
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
+    #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+    rendered_frames: Arc<RwLock<usize>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
@@ -4044,15 +4192,26 @@ pub fn start_video_thread<F, T>(
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
     T: InvokeUiSession,
 {
+    #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+    let video_callback = Arc::new(Mutex::new(video_callback));
+    #[cfg(not(all(target_os = "android", feature = "personal", feature = "hwcodec")))]
     let mut video_callback = video_callback;
     let mut last_chroma = None;
+    #[cfg(feature = "personal")]
+    let mut last_decoded_size = None;
+    #[cfg(feature = "personal")]
+    let mut decode_probe = None;
     let is_view_camera = session.is_view_camera();
 
     std::thread::spawn(move || {
         #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
-        let mut video_handler = None;
+        let mut video_handler: Option<VideoHandler> = None;
+        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+        let mut renderer: Option<android_video::Renderer> = None;
+        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+        let mut surface_pipeline = android_surface::Pipeline::new(rendered_frames, fps.clone());
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
@@ -4060,6 +4219,8 @@ pub fn start_video_thread<F, T>(
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
+                        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                        let has_keyframe = matches!(&data, MediaData::VideoFrame(_));
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
@@ -4080,7 +4241,33 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        #[cfg(feature = "personal")]
+                        let vf = {
+                            let mut vf = vf;
+                            if let Err(error) = crate::personal::video_filler::restore(&mut vf) {
+                                log::warn!("Invalid packed video from peer: {error:#}");
+                                session.on_error("Invalid packed video from peer");
+                                session.send(Data::Close);
+                                break;
+                            }
+                            vf
+                        };
                         let display = vf.display as usize;
+                        #[cfg(feature = "personal")]
+                        if vf.personal_display_probe != 0 {
+                            // Only a newly opened decoder can prove the new format. An old
+                            // stream can still contain frames of the same size after a Hz change.
+                            if let Some(handler) = video_handler.as_mut() {
+                                handler.reset(None);
+                            }
+                            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                            surface_pipeline.reset();
+                            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                            if let Some(worker) = renderer.take() {
+                                worker.finish();
+                            }
+                            decode_probe = Some(vf.personal_display_probe);
+                        }
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
@@ -4097,8 +4284,98 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                            if !is_view_camera {
+                                if format_changed {
+                                    if let Some(worker) = renderer.take() { worker.finish(); }
+                                }
+                                match surface_pipeline.handle(&session, &vf, handler, &chroma) {
+                                    Ok(true) => {
+                                        decode_probe = None;
+                                        continue;
+                                    }
+                                    Ok(false) => {},
+                                    Err(error) => {
+                                        log::error!("Android surface decoding failed: {error}");
+                                        crate::personal::session::deliver(&session.get_id(), &serde_json::json!({"type":"error", "message":format!("Android 硬解失败：{error}")}).to_string());
+                                        if let Some(request) = decode_probe.take().or_else(|| surface_pipeline.pending_probe()) {
+                                            session.send(Data::Message(crate::personal::session::display_confirmation(request, 0, 0)));
+                                            surface_pipeline.reset();
+                                            continue;
+                                        }
+                                        handler.reset(Some(format));
+                                        surface_pipeline.disable_for_configuration(
+                                            &session.get_id(), handler.decoder.android_decoder_name(),
+                                        );
+                                        if !has_keyframe {
+                                            *discard_queue.write().unwrap() = true;
+                                            session.refresh_video(display as _);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                            // During mode validation, RGB conversion must finish before the
+                            // receiver can confirm the decoded image.
+                            if format == CodecFormat::H265 && !is_view_camera && decode_probe.is_none() {
+                                if renderer.is_none() {
+                                    let present = video_callback.clone();
+                                    match android_video::Renderer::start(move |display, rgb| {
+                                        present.lock().unwrap()(display, rgb, std::ptr::null_mut(), true);
+                                    }) {
+                                        Ok(worker) => renderer = Some(worker),
+                                        Err(err) => {
+                                            log::error!("Failed to start H.265 render worker: {err}");
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if let Some(worker) = renderer.take() {
+                                worker.finish();
+                            }
+                            let result = handler.handle_frame_inner(
+                                vf,
+                                &mut pixelbuffer,
+                                &mut tmp_chroma,
+                                #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                                renderer.as_ref(),
+                            );
+                            match result {
                                 Ok(true) => {
+                                    #[cfg(feature = "personal")]
+                                    {
+                                        let size = if pixelbuffer {
+                                            (handler.rgb.w, handler.rgb.h)
+                                        } else {
+                                            (handler.texture.w, handler.texture.h)
+                                        };
+                                        if let Some(request) = decode_probe.take() {
+                                            session.send(Data::Message(crate::personal::session::display_confirmation(
+                                                request, size.0, size.1,
+                                            )));
+                                        }
+                                        if size.0 > 0 && size.1 > 0 && last_decoded_size != Some(size) {
+                                            last_decoded_size = Some(size);
+                                            crate::personal::session::deliver(
+                                                &session.get_id(),
+                                                &serde_json::json!({
+                                                    "type": "decoded_size", "display": display,
+                                                    "width": size.0, "height": size.1
+                                                }).to_string(),
+                                            );
+                                        }
+                                    }
+                                    #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                                    if renderer.is_none() {
+                                        video_callback.lock().unwrap()(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+                                    }
+                                    #[cfg(not(all(target_os = "android", feature = "personal", feature = "hwcodec")))]
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4123,6 +4400,16 @@ pub fn start_video_thread<F, T>(
                                     );
                                 }
                                 Err(e) => {
+                                    #[cfg(feature = "personal")]
+                                    if let Some(request) = decode_probe.take() {
+                                        hbb_common::throttled_log!(
+                                            std::time::Duration::from_secs(5), warn,
+                                            "Decode personal display request {request}: {e}",
+                                        );
+                                        session.send(Data::Message(crate::personal::session::display_confirmation(request, 0, 0)));
+                                        handler.reset(None);
+                                        continue;
+                                    }
                                     // This is a simple workaround.
                                     //
                                     // I only see the following error:
@@ -4139,6 +4426,12 @@ pub fn start_video_thread<F, T>(
                                 }
                                 _ => {}
                             }
+                        }
+
+                        #[cfg(feature = "personal")]
+                        if decode_probe.is_some() {
+                            // This stream can still produce the first output after more input.
+                            continue;
                         }
 
                         // check invalid decoders
@@ -4163,6 +4456,17 @@ pub fn start_video_thread<F, T>(
                         }
                     }
                     MediaData::Reset => {
+                        #[cfg(feature = "personal")]
+                        {
+                            last_decoded_size = None;
+                            decode_probe = None;
+                        }
+                        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
+                        surface_pipeline.reset();
+                        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+                        if let Some(worker) = renderer.take() {
+                            worker.finish();
+                        }
                         if let Some(handler) = video_handler.as_mut() {
                             handler.reset(None);
                         }
@@ -4178,6 +4482,10 @@ pub fn start_video_thread<F, T>(
             } else {
                 break;
             }
+        }
+        #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
+        if let Some(worker) = renderer {
+            worker.finish();
         }
         log::info!("Video decoder loop exits");
     });
@@ -5075,6 +5383,8 @@ pub trait Interface: Send + Clone + 'static + Sized {
 /// Data used by the client interface.
 #[derive(Clone)]
 pub enum Data {
+    #[cfg(all(target_os = "android", feature = "personal"))]
+    RefreshPersonalStream,
     Close,
     RejectInsecureConnection,
     Login((String, String, String, bool)),

@@ -107,6 +107,7 @@ class MainService : Service() {
             "is_start" -> {
                 isStart.toString()
             }
+            "boot_capture_pending" -> (isBootHostRunning && !isReady).toString()
             else -> ""
         }
     }
@@ -190,9 +191,13 @@ class MainService : Service() {
     private val wakeLock: PowerManager.WakeLock by lazy { powerManager.newWakeLock(PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "rustdesk:wakelock")}
 
     companion object {
+        @Volatile
         private var _isReady = false // media permission ready status
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
+        @Volatile
+        var isBootHostRunning = false
+            private set
         val isReady: Boolean
             get() = _isReady
         val isStart: Boolean
@@ -260,6 +265,7 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
+        isBootHostRunning = false
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
         super.onDestroy()
@@ -347,6 +353,13 @@ class MainService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d("whichService", "this service: ${Thread.currentThread()}")
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACT_START_HOST_AT_BOOT) {
+            isBootHostRunning = true
+            FFI.startService()
+            createForegroundNotification()
+            checkMediaPermission()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACT_INIT_MEDIA_PROJECTION_AND_SERVICE) {
             if (intent.getBooleanExtra(EXT_INIT_FROM_BOOT, false)) {
                 FFI.startService()
@@ -444,6 +457,7 @@ class MainService : Service() {
         mediaProjection = null
         mediaProjectionCallback = null
         _isReady = false
+        if (isBootHostRunning) createForegroundNotification()
         checkMediaPermission()
     }
 
@@ -495,6 +509,7 @@ class MainService : Service() {
         mediaProjection = projection
         mediaProjectionCallback = callback
         _isReady = true
+        if (isBootHostRunning) createForegroundNotification()
         checkMediaPermission()
         if (restartCapture) {
             captureRestartPending = false
@@ -672,6 +687,7 @@ class MainService : Service() {
 
     fun destroy() {
         Log.d(logTag, "destroy service")
+        isBootHostRunning = false
         _isReady = false
         _isAudioStart = false
 
@@ -692,6 +708,14 @@ class MainService : Service() {
     }
 
     fun checkMediaPermission(): Boolean {
+        if (resources.getBoolean(R.bool.personal_build)) {
+            Handler(Looper.getMainLooper()).post {
+                MainActivity.flutterMethodChannel?.invokeMethod(
+                    "on_state_changed",
+                    mapOf("name" to "boot_host", "value" to isBootHostRunning.toString())
+                )
+            }
+        }
         Handler(Looper.getMainLooper()).post {
             MainActivity.flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
@@ -766,6 +790,7 @@ class MainService : Service() {
         releaseMediaProjection()
         setMediaProjectionForegroundService(false)
         _isReady = false
+        if (isBootHostRunning) createForegroundNotification()
         checkMediaPermission()
         requestMediaProjection(true)
         return false
@@ -837,7 +862,13 @@ class MainService : Service() {
 
     @SuppressLint("UnspecifiedImmutableFlag")
     private fun createForegroundNotification() {
-        val intent = Intent(this, MainActivity::class.java).apply {
+        val awaitingConsent = isBootHostRunning && !isReady
+        val intent = if (awaitingConsent) {
+            Intent(this, PermissionRequestTransparentActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                action = ACT_REQUEST_MEDIA_PROJECTION
+            }
+        } else Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             action = Intent.ACTION_MAIN
             addCategory(Intent.CATEGORY_LAUNCHER)
@@ -852,10 +883,10 @@ class MainService : Service() {
             .setOngoing(true)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
-            .setAutoCancel(true)
+            .setAutoCancel(!awaitingConsent)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
+            .setContentText(if (awaitingConsent) getString(R.string.boot_waiting_for_capture) else translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_breadcrumb/flutter_breadcrumb.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:get/get.dart';
@@ -10,6 +11,7 @@ import 'package:toggle_switch/toggle_switch.dart';
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
+import '../../models/personal_model.dart';
 import '../../utils/android_documents.dart';
 
 class FileManagerPage extends StatefulWidget {
@@ -86,6 +88,23 @@ class _FileManagerPageState extends State<FileManagerPage> {
       gFFI.ffiModel.endAndroidDocumentPicker();
     }
   }
+
+  Future<void> _openLocalFile(Entry entry) async {
+    try {
+      await AndroidDocuments.openFile(entry.path);
+    } on PlatformException catch (error) {
+      debugPrint('Failed to view local file: ${error.code}');
+      if (!mounted) return;
+      showToast(error.code == 'document_viewer_missing'
+          ? '手机上没有可打开此文件的应用'
+          : '无法打开此文件，请检查文件类型和目录授权');
+    } catch (error) {
+      debugPrint('Failed to view local file: $error');
+      if (mounted) showToast('无法打开此文件');
+    }
+  }
+
+  bool get _canOpenLocalFiles => isAndroid && personalMode;
 
   Future<void> _importFiles() async {
     var imported = 0;
@@ -541,6 +560,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
             ? FileManagerView(
                 controller: model.localController,
                 selectMode: selectMode,
+                onOpenFile: _canOpenLocalFiles ? _openLocalFile : null,
               )
             : FileManagerView(
                 controller: model.remoteController,
@@ -715,8 +735,13 @@ class _FileManagerPageState extends State<FileManagerPage> {
 class FileManagerView extends StatefulWidget {
   final FileController controller;
   final Rx<SelectMode> selectMode;
+  final ValueChanged<Entry>? onOpenFile;
 
-  FileManagerView({required this.controller, required this.selectMode});
+  FileManagerView({
+    required this.controller,
+    required this.selectMode,
+    this.onOpenFile,
+  });
 
   @override
   State<StatefulWidget> createState() => _FileManagerViewState();
@@ -856,8 +881,8 @@ class _FileManagerViewState extends State<FileManagerView> {
                   }
                   if (entries[index].isDirectory || entries[index].isDrive) {
                     controller.openDirectory(entries[index].path);
-                  } else {
-                    // Perform file-related tasks.
+                  } else if (entries[index].isFile) {
+                    widget.onOpenFile?.call(entries[index]);
                   }
                 },
                 onLongPress: entries[index].isDrive

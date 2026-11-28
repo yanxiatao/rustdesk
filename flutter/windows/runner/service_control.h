@@ -83,7 +83,8 @@ inline DWORD RemoveService(const wchar_t* name) {
 }
 
 inline DWORD InstallService(const wchar_t* name, const wchar_t* executable,
-                            bool rollback_on_failure) {
+                            bool rollback_on_failure, DWORD start_type,
+                            bool register_only) {
   if (!*executable || wcschr(executable, L'"')) {
     return ERROR_INVALID_PARAMETER;
   }
@@ -100,7 +101,7 @@ inline DWORD InstallService(const wchar_t* name, const wchar_t* executable,
   ServiceHandle service(
       CreateServiceW(manager.get(), name, display_name.c_str(),
                      SERVICE_START | DELETE, SERVICE_WIN32_OWN_PROCESS,
-                     SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                     start_type, SERVICE_ERROR_NORMAL,
                      binary_path.c_str(), nullptr,
                      nullptr, nullptr, nullptr, nullptr),
       CloseServiceHandle);
@@ -113,12 +114,14 @@ inline DWORD InstallService(const wchar_t* name, const wchar_t* executable,
   if (!service) {
     return GetLastError();
   }
+  if (register_only) {
+    return ERROR_SUCCESS;
+  }
   if (StartServiceW(service.get(), 0, nullptr)) {
     return ERROR_SUCCESS;
   }
   const DWORD error = GetLastError();
-  // Only manual Start Service restores stop-service=Y on failure. Other
-  // installation paths retain the registration for a later startup attempt.
+  // A failed start must never remove a registration that predates this call.
   if (rollback_on_failure && created && error != ERROR_SERVICE_ALREADY_RUNNING &&
       !DeleteService(service.get())) {
     const DWORD rollback_error = GetLastError();
@@ -140,9 +143,23 @@ inline DWORD RunCommand(int count, wchar_t** args) {
   }
   const std::wstring_view operation(args[2]);
   const bool rollback_on_failure = operation == L"create-service-with-rollback";
-  if ((operation == L"create-service" || rollback_on_failure) &&
-      count == kInstallArgumentCount) {
-    return InstallService(args[3], args[4], rollback_on_failure);
+  const bool register_only = operation == L"register-service";
+  if (operation == L"create-service" || rollback_on_failure || register_only) {
+    DWORD start_type = SERVICE_AUTO_START;
+    if (count == kInstallArgumentCount + 1) {
+      const std::wstring_view mode(args[5]);
+      if (mode == L"demand") {
+        start_type = SERVICE_DEMAND_START;
+      } else if (mode == L"disabled" && register_only) {
+        start_type = SERVICE_DISABLED;
+      } else if (mode != L"auto") {
+        return ERROR_BAD_ARGUMENTS;
+      }
+    } else if (count != kInstallArgumentCount) {
+      return ERROR_BAD_ARGUMENTS;
+    }
+    return InstallService(args[3], args[4], rollback_on_failure, start_type,
+                          register_only);
   }
   if (operation == L"remove" && count == kRemoveArgumentCount) {
     return RemoveService(args[3]);

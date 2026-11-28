@@ -2,20 +2,35 @@
 # -*- coding: utf-8 -*-
 
 import json
+import io
 import sys
 import uuid
 import argparse
 import datetime
+import hashlib
 import subprocess
 import re
 import platform
 from pathlib import Path
 import shutil
+import urllib.request
+import zipfile
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 
 g_indent_unit = "\t"
 g_version = ""
 g_build_date = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+PERSONAL_VDD_RELEASE = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
+PERSONAL_VDD_RELEASE_SHA256 = "e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a"
+PERSONAL_VDD_LICENSE = "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/d437ebc/LICENSE"
+PERSONAL_VDD_FILE_SHA256 = {
+    "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
+    "MttVDD.dll": "c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05",
+    "mttvdd.cat": "08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6",
+    "LICENSE": "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03",
+}
 
 # Replace the following links with your own in the custom arp properties.
 # https://learn.microsoft.com/en-us/windows/win32/msi/property-reference
@@ -163,6 +178,10 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
     for file_path in path.glob("**/*"):
         if file_path.is_file():
             if file_path.name.lower() == f"{app_name}.exe".lower():
+                continue
+            if app_name == "RustDeskPersonal" and file_path.relative_to(path).parts[0].lower() in {
+                "usbmmidd_v2", "rustdeskidddriver",
+            }:
                 continue
 
             subdir = str(file_path.parent.relative_to(path))
@@ -447,16 +466,73 @@ def gen_content_between_tags(filename, tag_start, tag_end, func):
     return True
 
 
-def prepare_resources():
-    icon_src = Path(sys.argv[0]).parent.joinpath("../icon.ico")
+def prepare_resources(app_name, dist_dir):
+    if app_name == "RustDeskPersonal":
+        icon_src = dist_dir / "data/flutter_assets/assets/icon.ico"
+    else:
+        icon_src = Path(sys.argv[0]).parent.joinpath("../icon.ico")
     icon_dst = Path(sys.argv[0]).parent.joinpath("Package/Resources/icon.ico")
     if icon_src.exists():
         icon_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(icon_src, icon_dst)
         return True
     else:
-        # unreachable
         print(f"Error: icon.ico not found in {icon_src}")
+        return False
+
+
+def write_personal_display_profile(file):
+    profile = ET.Element("vdd_settings")
+    ET.SubElement(ET.SubElement(profile, "monitors"), "count").text = "1"
+    ET.SubElement(ET.SubElement(profile, "gpu"), "friendlyname").text = "default"
+    resolutions = ET.SubElement(profile, "resolutions")
+    sizes = (
+        (1920, 1080), (1280, 720), (1600, 900), (2560, 1440), (3440, 1440),
+        (3840, 2160), (5120, 1440), (5120, 2880), (7680, 4320),
+    )
+    for width, height in sizes:
+        for hz in (60, 30, 90, 120, 144, 165, 240, 280, 360, 480):
+            # MttVDD 11.30.4.434 calculates the target pixel rate in a 32-bit expression.
+            if width * height * hz > 0xFFFFFFFF:
+                continue
+            mode = ET.SubElement(resolutions, "resolution")
+            ET.SubElement(mode, "width").text = str(width)
+            ET.SubElement(mode, "height").text = str(height)
+            ET.SubElement(mode, "refresh_rate").text = str(hz)
+    options = ET.SubElement(profile, "options")
+    ET.SubElement(options, "CustomEdid").text = "false"
+    ET.SubElement(options, "HardwareCursor").text = "true"
+    ET.indent(profile)
+    ET.ElementTree(profile).write(file, encoding="utf-8", xml_declaration=True)
+
+
+def prepare_personal_display_driver(dist_dir):
+    driver_dir = dist_dir / "mttvdd"
+    try:
+        archive = None
+        for filename, digest in PERSONAL_VDD_FILE_SHA256.items():
+            file = driver_dir / filename
+            if file.is_file() and hashlib.sha256(file.read_bytes()).hexdigest() == digest:
+                continue
+            if filename == "LICENSE":
+                with urllib.request.urlopen(PERSONAL_VDD_LICENSE, timeout=30) as response:
+                    content = response.read()
+            else:
+                if archive is None:
+                    with urllib.request.urlopen(PERSONAL_VDD_RELEASE, timeout=30) as response:
+                        release = response.read()
+                    if hashlib.sha256(release).hexdigest() != PERSONAL_VDD_RELEASE_SHA256:
+                        raise ValueError("VirtualDrivers x64 release SHA-256 mismatch")
+                    archive = zipfile.ZipFile(io.BytesIO(release))
+                content = archive.read(f"VirtualDisplayDriver/{filename}")
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise ValueError(f"VirtualDrivers driver file SHA-256 mismatch: {filename}")
+            driver_dir.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(content)
+        write_personal_display_profile(driver_dir / "vdd_settings.xml")
+        return True
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+        print(f"Error: preparing the RustDeskPersonal x64 display driver: {error}", file=sys.stderr)
         return False
 
 
@@ -532,8 +608,10 @@ if __name__ == "__main__":
 
     app_name = args.app_name
     dist_dir = Path(sys.argv[0]).parent.joinpath(args.dist_dir).resolve()
+    if app_name == "RustDeskPersonal" and not prepare_personal_display_driver(dist_dir):
+        sys.exit(1)
 
-    if not prepare_resources():
+    if not prepare_resources(app_name, dist_dir):
         sys.exit(-1)
 
     if not init_global_vars(dist_dir, app_name, args):

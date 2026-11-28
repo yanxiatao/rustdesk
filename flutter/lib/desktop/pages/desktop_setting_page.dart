@@ -13,8 +13,11 @@ import 'package:flutter_hbb/desktop/pages/desktop_home_page.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
+import 'package:flutter_hbb/desktop/widgets/personal_service_autostart.dart';
+import 'package:flutter_hbb/desktop/widgets/personal_virtual_display_driver.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
+import 'package:flutter_hbb/models/personal_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
@@ -416,6 +419,15 @@ class _GeneralState extends State<_General> {
       controller: scrollController,
       children: [
         if (!isWeb) service(),
+        if (isWindows &&
+            personalMode &&
+            bind.mainIsInstalled() &&
+            bind.mainGetCommonSync(
+                    key: 'is-support-personal-virtual-display-driver') ==
+                'true')
+          _Card(
+              title: '高刷虚拟显示驱动',
+              children: const [PersonalVirtualDisplayDriver()]),
         theme(),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
@@ -516,7 +528,9 @@ class _GeneralState extends State<_General> {
               serviceBtnEnabled.value = true;
             });
           }();
-        }, enabled: serviceBtnEnabled.value)
+        }, enabled: serviceBtnEnabled.value),
+        if (isWindows && personalMode && bind.mainIsInstalled())
+          const PersonalServiceAutostart(),
       ]);
     });
   }
@@ -2013,10 +2027,42 @@ class _DisplayState extends State<_Display> {
       scrollStyle(context),
       imageQuality(context),
       codec(context),
+      if (isWindows && personalMode && !bind.isOutgoingOnly())
+        personalDesktopCapture(context),
       if (isDesktop) trackpadSpeed(context),
       if (!isWeb) privacyModeImpl(context),
       other(context),
     ]).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  Widget personalDesktopCapture(BuildContext context) {
+    const key = 'personal-desktop-capture';
+    final stored = bind.mainGetOptionSync(key: key);
+    final selected = stored.isEmpty || stored == 'auto' ? 'auto' : 'dxgi';
+
+    Future<void> onChanged(String value) async {
+      await bind.mainSetOption(key: key, value: value);
+      if (mounted) setState(() {});
+    }
+
+    final change = isOptionFixed(key) ? null : onChanged;
+    return _Card(title: '高刷抓屏', children: [
+      _Radio<String>(context,
+          value: 'auto',
+          groupValue: selected,
+          label: '自动（WGC 优先）',
+          onChanged: change),
+      _Radio<String>(context,
+          value: 'dxgi',
+          groupValue: selected,
+          label: '传统 DXGI',
+          onChanged: change),
+      const Align(
+        alignment: Alignment.centerLeft,
+        child: Text('在支持 HEVC NVENC 的桌面上，所有观看端均请求至少 90 FPS 且关闭省流时，自动模式优先使用 WGC。'
+            '会话总限额不超过 8 Mbps 或录制时使用传统抓屏。重新连接后生效。'),
+      ).marginOnly(left: _kContentHSubMargin),
+    ]);
   }
 
   Widget viewStyle(BuildContext context) {

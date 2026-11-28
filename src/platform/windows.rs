@@ -103,6 +103,12 @@ mod acl;
 pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_shell;
+#[cfg(feature = "personal")]
+pub(crate) mod personal_virtual_display_driver;
+#[cfg(all(feature = "flutter", feature = "personal"))]
+mod service_autostart;
+#[cfg(all(feature = "flutter", feature = "personal"))]
+pub(crate) use service_autostart::service_autostart;
 mod verified_update;
 mod msi_registry;
 pub(crate) use acl::current_process_user_sid_string;
@@ -1660,7 +1666,7 @@ fn get_after_install(
     )
     {create_service}
     reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
-    ", create_service=get_create_service(&exe))
+    ", create_service=get_create_service(&exe, "auto"))
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
@@ -1921,16 +1927,26 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
         bail!("MSI product code was not found in {subkey}");
     }
 
+    #[cfg(feature = "personal")]
+    let uninstall_cert_cmd = "";
+    #[cfg(not(feature = "personal"))]
     let mut uninstall_cert_cmd = "".to_string();
     let mut uninstall_printer_cmd = "".to_string();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_path) = exe.to_str() {
-            uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
+            #[cfg(not(feature = "personal"))]
+            {
+                uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
+            }
             if uninstall_printer {
                 uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
             }
         }
     }
+    #[cfg(feature = "personal")]
+    let uninstall_amyuni_idd = "";
+    #[cfg(not(feature = "personal"))]
+    let uninstall_amyuni_idd = get_uninstall_amyuni_idd();
     Ok(format!(
         "
     {before_uninstall}
@@ -1944,7 +1960,6 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
     ",
         before_uninstall=get_before_uninstall(kill_self)?,
-        uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
         app_name = crate::get_app_name(),
     ))
 }
@@ -3172,6 +3187,21 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     }
 }
 
+#[cfg(feature = "personal")]
+pub(crate) fn current_personal_display_mode(name: &str) -> ResultType<crate::personal::session::DisplayMode> {
+    let device_name = str_to_device_name(name);
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = std::mem::size_of::<DEVMODEW>() as _;
+    if unsafe { EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(crate::personal::session::DisplayMode {
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        hz: mode.dmDisplayFrequency,
+    })
+}
+
 pub(super) fn change_resolution_directly(
     name: &str,
     width: usize,
@@ -3219,10 +3249,12 @@ pub fn user_accessible_folder() -> ResultType<PathBuf> {
 }
 
 #[inline]
+#[cfg(not(feature = "personal"))]
 pub fn uninstall_cert() -> ResultType<()> {
     cert::uninstall_cert()
 }
 
+#[cfg(not(feature = "personal"))]
 mod cert {
     use hbb_common::ResultType;
 
@@ -3418,6 +3450,14 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
         Ok(commands) => commands,
         Err(err) => {
             log::error!("Failed to prepare service removal: {err}");
+            return true;
+        }
+    };
+    #[cfg(all(feature = "flutter", feature = "personal"))]
+    let remove_service = match service_autostart::remember_before_removal(&crate::get_app_name()) {
+        Ok(remember) => format!("{remember}{remove_service}"),
+        Err(error) => {
+            log::error!("Cannot preserve the service start mode before stopping: {error:#}");
             return true;
         }
     };
@@ -4035,7 +4075,7 @@ fn native_after_install_commands(
     exe: &str,
     installed_now: bool,
 ) -> ResultType<String> {
-    let service = get_create_service(exe);
+    let service = get_create_service(exe, "auto");
     if service.is_empty() {
         return Ok(commands);
     }
@@ -4074,13 +4114,17 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
     let app_name = crate::get_app_name();
     let is_create = matches!(operation, "create-service" | "create-service-with-rollback");
     let legacy = match operation {
-        "create-service" | "create-service-with-rollback" => get_create_service(exe),
+        "create-service" | "create-service-with-rollback" => get_create_service(exe, "auto"),
         "remove" => format!("sc stop {app_name}\r\nsc delete {app_name}"),
         _ => bail!("Unsupported service operation: {operation}"),
     };
     if legacy.is_empty() || (is_create && Config::get_option("stop-service") == "Y") {
         return Ok(legacy);
     }
+    #[cfg(all(feature = "flutter", feature = "personal"))]
+    let manual = is_create && service_autostart::registration_is_manual(&app_name)?;
+    #[cfg(not(all(feature = "flutter", feature = "personal")))]
+    let manual = false;
     // A fresh installation has just copied this runner. Otherwise only use the
     // new command when the caller is the installed executable; other versions
     // may not recognize it.
@@ -4091,15 +4135,22 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
             .ok_or_else(|| anyhow!("Current executable path is not valid Unicode"))?;
         if !current.eq_ignore_ascii_case(exe) {
             log::debug!("Keeping legacy service commands for a different installed executable");
-            return Ok(legacy);
+            return Ok(if manual {
+                get_create_service(exe, "demand")
+            } else {
+                legacy
+            });
         }
     }
     validate_install_value(exe)?;
-    let executable_argument = if is_create {
+    let mut executable_argument = if is_create {
         format!(" \"{exe}\"")
     } else {
         String::new()
     };
+    if manual {
+        executable_argument.push_str(" demand");
+    }
     Ok(format!(
         "start \"\" /b /wait \"{exe}\" --service-control {operation} \"{app_name}\"{executable_argument}\r\n\
          if not \"%errorlevel%\"==\"0\" exit /b %errorlevel%"
@@ -4128,7 +4179,7 @@ sc delete {app_name}
 )
 }
 
-fn get_create_service(exe: &str) -> String {
+fn get_create_service(exe: &str, start_mode: &str) -> String {
     if config::is_outgoing_only() {
         return "".to_string();
     }
@@ -4140,7 +4191,7 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
     } else {
         let exe = escape_nested_cmd_ampersands(exe);
         format!("
-sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
+sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= {start_mode} DisplayName= \"{app_name} Service\"
 sc start {app_name}
 ",
     app_name = crate::get_app_name())
@@ -4341,6 +4392,7 @@ impl Drop for WallPaperRemover {
     }
 }
 
+#[cfg(not(feature = "personal"))]
 fn get_uninstall_amyuni_idd() -> String {
     match std::env::current_exe() {
         Ok(path) => format!("\"{}\" --uninstall-amyuni-idd", path.to_str().unwrap_or("")),

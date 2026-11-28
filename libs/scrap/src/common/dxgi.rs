@@ -50,7 +50,7 @@ impl Capturer {
 
 impl TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
-        match self.inner.frame(timeout.as_millis() as _) {
+        match self.inner.frame_with_timeout(timeout) {
             Ok(frame) => Ok(frame),
             Err(ref error) if error.kind() == TimedOut => Err(WouldBlock.into()),
             Err(error) => Err(error),
@@ -73,6 +73,11 @@ impl TraitCapturer for Capturer {
     #[cfg(feature = "vram")]
     fn set_output_texture(&mut self, texture: bool) {
         self.inner.set_output_texture(texture);
+    }
+
+    #[cfg(all(feature = "vram", feature = "wgc"))]
+    fn try_use_wgc(&mut self) -> io::Result<bool> {
+        self.inner.try_use_wgc()
     }
 }
 

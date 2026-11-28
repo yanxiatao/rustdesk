@@ -63,7 +63,7 @@ pub trait PrivacyMode: Sync + Send {
 
     fn get_impl_key(&self) -> &str;
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
         bail!(
             "Prepared virtual displays are unsupported for {}",
@@ -221,7 +221,7 @@ fn get_supported_impl(impl_key: &str) -> String {
     cur_impl
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "personal")))]
 pub fn prepare_virtual_display(
     impl_key: &str,
     conn_id: i32,
@@ -258,9 +258,23 @@ pub fn prepare_virtual_display(
 pub async fn turn_on_privacy(
     impl_key: &str,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(all(windows, not(feature = "personal")))] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "personal"))]
+    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        || is_async_privacy_mode()
+    {
+        let impl_key = impl_key.to_owned();
+        return match hbb_common::tokio::task::spawn_blocking(move || {
+            turn_on_privacy_sync(&impl_key, conn_id)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Some(Err(error.into())),
+        };
+    }
+    #[cfg(all(windows, not(feature = "personal")))]
     if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
         && crate::virtual_display_manager::is_amyuni_idd()
     {
@@ -270,7 +284,7 @@ pub async fn turn_on_privacy(
         turn_on_privacy_async(
             impl_key.to_string(),
             conn_id,
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "personal")))]
             prepared_display,
         )
         .await
@@ -278,7 +292,7 @@ pub async fn turn_on_privacy(
         turn_on_privacy_sync(
             impl_key,
             conn_id,
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "personal")))]
             prepared_display,
         )
     }
@@ -297,14 +311,14 @@ fn is_async_privacy_mode() -> bool {
 async fn turn_on_privacy_async(
     impl_key: String,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(all(windows, not(feature = "personal")))] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         let res = turn_on_privacy_sync(
             &impl_key,
             conn_id,
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "personal")))]
             prepared_display,
         );
         let _ = tx.send(res);
@@ -324,7 +338,7 @@ async fn turn_on_privacy_async(
 fn turn_on_privacy_sync(
     impl_key: &str,
     conn_id: i32,
-    #[cfg(windows)] prepared_display: Option<u32>,
+    #[cfg(all(windows, not(feature = "personal")))] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
@@ -367,7 +381,7 @@ fn turn_on_privacy_sync(
     }
 
     let privacy_mode = privacy_mode_lock.as_mut()?;
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "personal")))]
     if let Some(index) = prepared_display {
         if let Err(error) = privacy_mode.add_prepared_virtual_display(index) {
             return Some(Err(error));

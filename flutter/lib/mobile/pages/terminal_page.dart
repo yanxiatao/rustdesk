@@ -23,6 +23,7 @@ import '../../consts.dart';
 const _terminalBackgroundOpacity = 1.0;
 
 Widget _buildTerminalViewForPlatform({
+  required FocusNode? focusNode,
   required bool reportMouseInput,
   required bool reportTouchInput,
   required Terminal terminal,
@@ -38,7 +39,8 @@ Widget _buildTerminalViewForPlatform({
     return TerminalMouseInteraction(
       terminal,
       controller: controller,
-      autofocus: true,
+      focusNode: focusNode,
+      autofocus: focusNode == null,
       textStyle: textStyle,
       deleteDetection: deleteDetection,
       reportTouchInput: reportTouchInput,
@@ -52,7 +54,8 @@ Widget _buildTerminalViewForPlatform({
   return TerminalView(
     terminal,
     controller: controller,
-    autofocus: true,
+    focusNode: focusNode,
+    autofocus: focusNode == null,
     textStyle: textStyle,
     deleteDetection: deleteDetection,
     shortcuts: shortcuts,
@@ -72,6 +75,11 @@ class TerminalPage extends StatefulWidget {
     this.forceRelay,
     this.connToken,
     this.loginMethod = '',
+    this.terminalId = 0,
+    this.focusNode,
+    this.onShellClosed,
+    this.onRequestClose,
+    this.onPersistentSessions,
   }) : super(key: key);
   final String id;
   final String loginMethod;
@@ -79,7 +87,11 @@ class TerminalPage extends StatefulWidget {
   final bool? forceRelay;
   final bool? isSharedPassword;
   final String? connToken;
-  final terminalId = 0;
+  final int terminalId;
+  final FocusNode? focusNode;
+  final VoidCallback? onShellClosed;
+  final VoidCallback? onRequestClose;
+  final ValueChanged<List<int>>? onPersistentSessions;
 
   @override
   State<TerminalPage> createState() => _TerminalPageState();
@@ -171,9 +183,14 @@ class _TerminalPageState extends State<TerminalPage>
     // Auto-close connection when shell exits
     _terminalModel.onClosed = () {
       if (mounted) {
+        if (widget.onShellClosed != null) { widget.onShellClosed!(); return; }
         closeConnection(id: widget.id);
       }
     };
+    _terminalModel.onPersistentSessions = widget.onPersistentSessions;
+    if (_ffi.ffiModel.terminalReady) {
+      _terminalModel.openTerminal();
+    }
 
     // Web desktop users have full hardware keyboard access, so the on-screen
     // terminal extra keys bar is unnecessary and disabled.
@@ -193,8 +210,11 @@ class _TerminalPageState extends State<TerminalPage>
         bind.mainGetLocalOption(key: kOptionShowTerminalCtrlKeys) == 'Y';
     // Initialize terminal connection
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _ffi.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      if (!mounted) return;
+      if (!_ffi.ffiModel.terminalReady) {
+        _ffi.dialogManager
+            .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      }
 
       if (_showTerminalExtraKeys) {
         _updateKeyboardHeight();
@@ -416,11 +436,16 @@ class _TerminalPageState extends State<TerminalPage>
     super.build(context);
     return WillPopScope(
       onWillPop: () async {
-        clientClose(sessionId, _ffi);
+        _requestClose();
         return false; // Prevent default back behavior
       },
       child: buildBody(),
     );
+  }
+
+  void _requestClose() {
+    if (widget.onRequestClose != null) { widget.onRequestClose!(); }
+    else { clientClose(sessionId, _ffi); }
   }
 
   Widget buildBody() {
@@ -436,6 +461,7 @@ class _TerminalPageState extends State<TerminalPage>
                 builder: (context, constraints) {
                   final heightPx = constraints.maxHeight;
                   return _buildTerminalViewForPlatform(
+                    focusNode: widget.focusNode,
                     reportMouseInput: isWebDesktop || isAndroid,
                     reportTouchInput: isIOS,
                     terminal: _terminalModel.terminal,
@@ -510,7 +536,7 @@ class _TerminalPageState extends State<TerminalPage>
                     ..onEnd = (details) {
                       // Check if swipe started from left edge and moved right
                       if (_swipeStartX < edgeThreshold && (_swipeCurrentX - _swipeStartX) > swipeThreshold) {
-                        clientClose(sessionId, _ffi);
+                        _requestClose();
                       }
                       _swipeStartX = 0;
                       _swipeCurrentX = 0;
@@ -557,7 +583,7 @@ class _TerminalPageState extends State<TerminalPage>
               child: InkWell(
                 customBorder: const CircleBorder(),
                 onTap: () {
-                  clientClose(sessionId, _ffi);
+                  _requestClose();
                 },
                 child: Tooltip(
                   message: translate('Close'),

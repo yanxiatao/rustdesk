@@ -58,6 +58,10 @@ class _FloatingMouseWidgetsState extends State<FloatingMouseWidgets> {
 
   void _onVirtualMouseModeChanged() {
     if (mounted) {
+      if (!_virtualMouseMode.showVirtualMouse) {
+        _cursorModel.blockEvents = false;
+        isSpecialHoldDragActive = false;
+      }
       setState(() {});
     }
   }
@@ -78,10 +82,11 @@ class _FloatingMouseWidgetsState extends State<FloatingMouseWidgets> {
     }
     return Stack(
       children: [
-        FloatingWheel(
-          inputModel: _inputModel,
-          cursorModel: _cursorModel,
-        ),
+        if (virtualMouseMode.showVirtualMouseWheel)
+          FloatingWheel(
+            inputModel: _inputModel,
+            cursorModel: _cursorModel,
+          ),
         if (virtualMouseMode.showVirtualJoystick)
           VirtualJoystick(
             cursorModel: _cursorModel,
@@ -120,6 +125,7 @@ class _FloatingWheelState extends State<FloatingWheel> {
   bool _isUpDown = false;
   bool _isMidDown = false;
   bool _isDownDown = false;
+  final _activePointers = <int>{};
 
   Orientation? _previousOrientation;
 
@@ -163,6 +169,12 @@ class _FloatingWheelState extends State<FloatingWheel> {
   @override
   void dispose() {
     _scrollTimer?.cancel();
+    if (_isMidDown) _inputModel.tapUp(MouseButtons.wheel);
+    // The canvas also saw these touches. Cancel them before unblocking the
+    // wheel area so a later lift cannot be recognized as a canvas tap.
+    for (final pointer in _activePointers) {
+      WidgetsBinding.instance.cancelPointer(pointer);
+    }
     if (_lastBlockedRect != null) {
       _cursorModel.removeBlockedRect(_lastBlockedRect!);
     }
@@ -189,8 +201,12 @@ class _FloatingWheelState extends State<FloatingWheel> {
       IconData iconData) {
     return Listener(
       onPointerDown: onPointerDown,
-      onPointerUp: onPointerUp,
-      onPointerCancel: onPointerCancel,
+      onPointerUp: (event) {
+        if (mounted) onPointerUp(event);
+      },
+      onPointerCancel: (event) {
+        if (mounted) onPointerCancel(event);
+      },
       child: Container(
         width: _wheelWidth,
         height: 55,
@@ -215,8 +231,19 @@ class _FloatingWheelState extends State<FloatingWheel> {
     return Positioned(
       left: _position.dx,
       top: _position.dy,
-      child: _buildWidget(context),
+      child: Listener(
+        onPointerDown: (event) => _activePointers.add(event.pointer),
+        onPointerUp: (event) => _activePointers.remove(event.pointer),
+        onPointerCancel: (event) => _activePointers.remove(event.pointer),
+        child: _buildWidget(context),
+      ),
     );
+  }
+
+  void _releaseMiddleButton() {
+    if (!mounted || !_isMidDown) return;
+    setState(() => _isMidDown = false);
+    _inputModel.tapUp(MouseButtons.wheel);
   }
 
   Widget _buildWidget(BuildContext context) {
@@ -255,18 +282,8 @@ class _FloatingWheelState extends State<FloatingWheel> {
               });
               _inputModel.tapDown(MouseButtons.wheel);
             },
-            onPointerUp: (event) {
-              setState(() {
-                _isMidDown = false;
-              });
-              _inputModel.tapUp(MouseButtons.wheel);
-            },
-            onPointerCancel: (event) {
-              setState(() {
-                _isMidDown = false;
-              });
-              _inputModel.tapUp(MouseButtons.wheel);
-            },
+            onPointerUp: (_) => _releaseMiddleButton(),
+            onPointerCancel: (_) => _releaseMiddleButton(),
             child: Container(
               width: _wheelWidth,
               height: 52,

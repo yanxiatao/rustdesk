@@ -1,20 +1,31 @@
 use base::platform::windows::is_windows_version_or_greater;
+#[cfg(not(feature = "personal"))]
 use hbb_common::{bail, ResultType};
 
 // This string is defined here.
 //  https://github.com/rustdesk-org/RustDeskIddDriver/blob/b370aad3f50028b039aad211df60c8051c4a64d6/RustDeskIddDriver/RustDeskIddDriver.inf#LL73C1-L73C40
 pub const RUSTDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
+#[cfg(not(feature = "personal"))]
 pub const AMYUNI_IDD_DEVICE_STRING: &'static str = "USB Mobile Monitor Virtual Display\0";
 
+#[cfg(feature = "personal")]
+pub(crate) mod personal_display;
+
+#[cfg(not(feature = "personal"))]
 const IDD_IMPL: &str = IDD_IMPL_AMYUNI;
+#[cfg(not(feature = "personal"))]
 const IDD_IMPL_RUSTDESK: &str = "rustdesk_idd";
+#[cfg(not(feature = "personal"))]
 const IDD_IMPL_AMYUNI: &str = "amyuni_idd";
+#[cfg(not(feature = "personal"))]
 const IDD_PLUG_OUT_ALL_INDEX: i32 = -1;
 
+#[cfg(not(feature = "personal"))]
 pub fn is_amyuni_idd() -> bool {
     IDD_IMPL == IDD_IMPL_AMYUNI
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn get_cur_device_string() -> &'static str {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => RUSTDESK_IDD_DEVICE_STRING,
@@ -34,6 +45,7 @@ pub fn is_virtual_display_supported() -> bool {
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn plug_in_headless() -> ResultType<()> {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_headless(),
@@ -42,6 +54,7 @@ pub fn plug_in_headless() -> ResultType<()> {
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     if !crate::platform::windows::is_self_service_running() {
@@ -70,6 +83,7 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
 }
 
 #[inline]
+#[cfg(not(feature = "personal"))]
 pub fn plug_in_monitor(idx: u32, modes: Vec<virtual_display::MonitorMode>) -> ResultType<()> {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_index_modes(idx, modes),
@@ -78,6 +92,7 @@ pub fn plug_in_monitor(idx: u32, modes: Vec<virtual_display::MonitorMode>) -> Re
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => {
@@ -93,6 +108,7 @@ pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultT
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn plug_in_peer_request(modes: Vec<Vec<virtual_display::MonitorMode>>) -> ResultType<Vec<u32>> {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_peer_request(modes),
@@ -104,6 +120,7 @@ pub fn plug_in_peer_request(modes: Vec<Vec<virtual_display::MonitorMode>>) -> Re
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn plug_out_monitor_indices(
     indices: &[u32],
     force_all: bool,
@@ -121,6 +138,7 @@ pub fn plug_out_monitor_indices(
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub fn reset_all() -> ResultType<()> {
     match IDD_IMPL {
         IDD_IMPL_RUSTDESK => rustdesk_idd::reset_all(),
@@ -335,51 +353,6 @@ pub mod rustdesk_idd {
         Ok(())
     }
 
-    #[cfg(feature = "personal")]
-    pub struct ExtensionDisplay {
-        index: u32,
-        name: String,
-    }
-
-    #[cfg(feature = "personal")]
-    impl ExtensionDisplay {
-        pub fn create() -> ResultType<Self> {
-            let modes = vec![vec![virtual_display::MonitorMode { width: 1920, height: 1080, sync: 60 }]];
-            let index = plug_in_peer_request(modes)?.into_iter().next()
-                .ok_or_else(|| hbb_common::anyhow::anyhow!("The indexed driver has no available virtual display"))?;
-            let name = VIRTUAL_DISPLAY_MANAGER.lock().unwrap().peer_index_name
-                .get(&index).cloned().unwrap_or_default();
-            let display = Self { index, name };
-            if display.name.is_empty() {
-                bail!("The extension display was not enumerated by Windows");
-            }
-            Ok(display)
-        }
-
-        pub fn matches(&self, name: &str) -> bool {
-            windows::is_device_name(&self.name, name)
-        }
-    }
-
-    #[cfg(feature = "personal")]
-    impl Drop for ExtensionDisplay {
-        fn drop(&mut self) {
-            let index = self.index;
-            let remove = move || {
-                let mut manager = VIRTUAL_DISPLAY_MANAGER.lock().unwrap();
-                if let Err(error) = virtual_display::plug_out_monitor(index) {
-                    log::error!("Failed to remove extension display {index}: {error}");
-                    return;
-                }
-                manager.peer_index_name.remove(&index);
-            };
-            match hbb_common::tokio::runtime::Handle::try_current() {
-                Ok(runtime) => { runtime.spawn_blocking(remove); }
-                Err(_) => remove(),
-            }
-        }
-    }
-
     pub fn is_virtual_display(name: &str) -> bool {
         let lock = VIRTUAL_DISPLAY_MANAGER.lock().unwrap();
         if let Some((_, device_name)) = &lock.headless_index_name {
@@ -427,6 +400,7 @@ pub mod rustdesk_idd {
     }
 }
 
+#[cfg(not(feature = "personal"))]
 pub mod amyuni_idd {
     use super::windows;
     use crate::platform::{reg_display_settings, win_device};
@@ -442,14 +416,14 @@ pub mod amyuni_idd {
     };
 
     const INF_PATH: &str = r#"usbmmidd_v2\usbmmIdd.inf"#;
-    const INTERFACE_GUID: GUID = GUID {
+    pub(super) const INTERFACE_GUID: GUID = GUID {
         Data1: 0xb5ffd75f,
         Data2: 0xda40,
         Data3: 0x4353,
         Data4: [0x8f, 0xf8, 0xb6, 0xda, 0xf6, 0xf1, 0xd8, 0xca],
     };
     const HARDWARE_ID: &str = "usbmmidd";
-    const PLUG_MONITOR_IO_CONTROL_CDOE: u32 = 2307084;
+    pub(super) const PLUG_MONITOR_IO_CONTROL_CDOE: u32 = 2307084;
     const INSTALLER_EXE_FILE: &str = "deviceinstaller64.exe";
     const DIAGNOSTIC_LOG_INTERVAL: Duration = Duration::from_secs(1);
     const PRIVACY_INITIALIZATION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1049,8 +1023,8 @@ mod windows {
             cfgmgr32::{CM_Get_DevNode_Status, CR_SUCCESS},
             cguid::GUID_NULL,
             setupapi::{
-                SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
-                SP_DEVINFO_DATA,
+                SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+                SetupDiGetDeviceRegistryPropertyW, SP_DEVINFO_DATA,
             },
             wingdi::{
                 DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER,
@@ -1220,6 +1194,7 @@ mod windows {
             device_index += 1;
         }
 
+        unsafe { SetupDiDestroyDeviceInfoList(device_info_set) };
         display_drivers
     }
 }

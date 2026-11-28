@@ -629,16 +629,19 @@ class _PermissionCheckerState extends State<PermissionChecker> {
     return PaddingCard(
         title: translate("Permissions"),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          serverModel.mediaOk && !hideStopService
+          (serverModel.mediaOk || serverModel.bootHostWaitingForCapture) &&
+                  !hideStopService
               ? ElevatedButton.icon(
                       style: ButtonStyle(
                           backgroundColor:
                               MaterialStateProperty.all(Colors.red)),
                       icon: const Icon(Icons.stop),
-                      onPressed: serverModel.toggleService,
+                      onPressed: () => serverModel.toggleService(stop: true),
                       label: Text(translate("Stop service")))
                   .marginOnly(bottom: 8)
               : SizedBox.shrink(),
+          if (serverModel.bootHostWaitingForCapture)
+            const Text('被控服务已启动。打开「屏幕录制」并授权后即可远控。'),
           if (!hideStopService || !serverModel.mediaOk)
             PermissionRow(
                 translate("Screen Capture"),
@@ -972,7 +975,7 @@ void androidChannelInit() {
           }
         case "on_media_projection_canceled":
           {
-            gFFI.serverModel.stopService();
+            gFFI.serverModel.cancelScreenCapture();
             break;
           }
         case "msgbox":

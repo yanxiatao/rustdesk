@@ -213,6 +213,40 @@ impl EncoderApi for HwRamEncoder {
 }
 
 impl HwRamEncoder {
+    #[cfg(windows)]
+    pub(crate) fn new_with_framerate(config: HwRamEncoderConfig, fps: i32) -> ResultType<Self> {
+        let rc = Self::rate_control(&config);
+        let mut bitrate = Self::bitrate(&config.name, config.width, config.height, config.quality);
+        bitrate = Self::check_bitrate_range(&config, bitrate);
+        let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+        let ctx = EncodeContext {
+            name: config.name.clone(),
+            mc_name: config.mc_name.clone(),
+            width: config.width as _,
+            height: config.height as _,
+            pixfmt: DEFAULT_PIXFMT,
+            align: HW_STRIDE_ALIGN as _,
+            kbs: bitrate as i32,
+            fps,
+            gop,
+            quality: DEFAULT_HW_QUALITY,
+            rc,
+            q: -1,
+            thread_count: codec_thread_num(16) as _, // ffmpeg's thread_count is used for cpu
+        };
+        let format = Encoder::format_from_name(config.name.clone())
+            .map_err(|_| anyhow!("failed to get format from name:{}", config.name))?;
+        let encoder = Encoder::new(ctx)
+            .map_err(|_| anyhow!("Failed to create encoder"))?;
+        Ok(Self {
+            encoder,
+            format,
+            pixfmt: DEFAULT_PIXFMT,
+            bitrate,
+            config,
+        })
+    }
+
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
         let mut info = None;
         let best = CodecInfo::prioritized(HwCodecConfig::get().ram_encode);
@@ -373,6 +407,39 @@ impl HwRamDecoder {
             Err(e) => Err(anyhow!(e)),
         }
     }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn decode_owned(
+        &mut self,
+        frames: &EncodedVideoFrames,
+    ) -> ResultType<Option<DecodedRamFrame>> {
+        let mut latest = None;
+        for packet in &frames.frames {
+            if let Some(frame) = self
+                .decoder
+                .decode(&packet.data)
+                .map_err(|e| anyhow!(e))?
+                .pop()
+            {
+                latest = Some(DecodedRamFrame(frame));
+            }
+        }
+        Ok(latest)
+    }
+}
+
+#[cfg(target_os = "android")]
+pub struct DecodedRamFrame(DecodeFrame);
+
+#[cfg(target_os = "android")]
+impl DecodedRamFrame {
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.0.width as usize, self.0.height as usize)
+    }
+
+    pub fn to_rgb(&self, rgb: &mut ImageRgb) -> ResultType<()> {
+        HwRamDecoderImage { frame: &self.0 }.to_fmt(rgb, &mut Vec::new())
+    }
 }
 
 pub struct HwRamDecoderImage<'a> {
@@ -392,8 +459,12 @@ impl HwRamDecoderImage<'_> {
         rgb.raw.resize(rgb.h * bytes_per_row, 0);
         match frame.pixfmt {
             AVPixelFormat::AV_PIX_FMT_NV12 => {
-                // I420ToARGB is much faster than NV12ToARGB in tests on Windows
-                if cfg!(windows) {
+                // The AVX2 NV12 converter can write RGB without an intermediate I420 frame.
+                #[cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))]
+                let use_planar = !std::is_x86_feature_detected!("avx2");
+                #[cfg(not(all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
+                let use_planar = cfg!(windows);
+                if use_planar {
                     let Ok((linesize_i420, offset_i420, len_i420)) = ffmpeg_linesize_offset_length(
                         AVPixelFormat::AV_PIX_FMT_YUV420P,
                         width as _,

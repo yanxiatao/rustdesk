@@ -46,6 +46,109 @@ pub const MAX_ERROR_TIMEOUT: u64 = 1_000;
 pub const SERVICE_OPTION_VALUE_TRUE: &str = "1";
 pub const SERVICE_OPTION_VALUE_FALSE: &str = "0";
 
+#[cfg(feature = "personal")]
+impl GenericService {
+    pub(super) fn send_personal_video_frame(
+        &self,
+        original: (Message, u64),
+        packed: (Message, u64),
+        qos: &super::video_qos::VideoQoS,
+    ) -> (HashSet<i32>, u64) {
+        if qos.data_saver(false) == super::video_qos::DataSaver::Off {
+            let (message, size) = original;
+            return (self.send_video_frame(message), size);
+        }
+        // The caller holds QoS while validating and enqueueing the same set of subscribers.
+        let mut inner = self.0.write().unwrap();
+        let (message, size) = if !inner.subscribes.is_empty()
+            && inner
+                .subscribes
+                .keys()
+                .all(|&id| qos.supports_personal_h264_filler(id))
+        {
+            packed
+        } else {
+            original
+        };
+        let message = Arc::new(message);
+        let mut ids = HashSet::new();
+        for (&id, subscriber) in &mut inner.subscribes {
+            subscriber.send(Arc::clone(&message));
+            ids.insert(id);
+        }
+        (ids, size)
+    }
+}
+
+#[cfg(all(test, feature = "personal"))]
+#[test]
+fn packed_video_is_dispatched_only_when_every_subscriber_is_ready() {
+    use super::video_qos::VideoQoS;
+    use crate::personal::video_filler;
+    use base::message_proto::{EncodedVideoFrame, VideoFrame};
+    use hbb_common::{protobuf::Message as _, tokio::sync::mpsc};
+
+    let service = GenericService::new("packed-video".to_owned(), false);
+    let mut qos = VideoQoS::default();
+    let (first, mut first_rx) = mpsc::unbounded_channel();
+    service.on_subscribe(ConnInner::new(1, None, Some(first)));
+    qos.on_connection_open(1);
+    qos.personal_data_saver(1, true);
+    qos.set_personal_h264_filler_support(1);
+
+    let mut data = vec![0, 0, 0, 1, 0x65, 0xaa, 0x80, 0, 0, 1, 12];
+    data.resize(data.len() + 512, 0xff);
+    data.push(0x80);
+    let mut frame = VideoFrame::new();
+    frame.mut_h264s().frames.push(EncodedVideoFrame {
+        data: data.into(),
+        key: true,
+        ..Default::default()
+    });
+    let mut packed = Message::new();
+    packed.set_video_frame(video_filler::pack(&frame).unwrap());
+    let mut original = Message::new();
+    original.set_video_frame(frame);
+    let original_size = original.compute_size();
+    let packed_size = packed.compute_size();
+    let dispatch = |qos: &VideoQoS| {
+        service.send_personal_video_frame(
+            (original.clone(), original_size),
+            (packed.clone(), packed_size),
+            qos,
+        )
+    };
+    let received_size = |message: Arc<Message>| message.write_to_bytes().unwrap().len() as u64;
+
+    assert_eq!(dispatch(&qos), (HashSet::from([1]), packed_size));
+    assert_eq!(received_size(first_rx.try_recv().unwrap().1), packed_size);
+
+    qos.user_image_quality(1, 125 << 8);
+    assert_eq!(dispatch(&qos), (HashSet::from([1]), packed_size));
+    assert_eq!(received_size(first_rx.try_recv().unwrap().1), packed_size);
+
+    // The new subscriber can already be on the service while its QoS entry is absent.
+    let (second, mut second_rx) = mpsc::unbounded_channel();
+    service.on_subscribe(ConnInner::new(2, None, Some(second)));
+    for registered in [false, true] {
+        if registered {
+            qos.on_connection_open(2);
+            qos.personal_data_saver(2, true);
+        }
+        assert_eq!(dispatch(&qos), (HashSet::from([1, 2]), original_size));
+        assert_eq!(received_size(first_rx.try_recv().unwrap().1), original_size);
+        assert_eq!(received_size(second_rx.try_recv().unwrap().1), original_size);
+    }
+
+    qos.set_personal_h264_filler_support(2);
+    assert_eq!(dispatch(&qos).1, packed_size);
+    qos.user_record(1, true);
+    assert_eq!(dispatch(&qos).1, original_size);
+    qos.user_record(1, false);
+    qos.personal_data_saver(1, false);
+    assert_eq!(dispatch(&qos).1, original_size);
+}
+
 #[derive(Clone)]
 pub struct EmptyExtraFieldService {
     pub sp: GenericService,

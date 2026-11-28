@@ -30,13 +30,11 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
+use hbb_common::{anyhow::anyhow, config};
+#[cfg(not(all(windows, feature = "personal")))]
+use hbb_common::tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    Mutex as TokioMutex,
 };
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
@@ -55,6 +53,8 @@ use scrap::{
 use std::io::ErrorKind::ConnectionReset;
 #[cfg(windows)]
 use std::sync::Once;
+#[cfg(all(windows, feature = "personal"))]
+use std::sync::mpsc;
 use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
@@ -63,8 +63,25 @@ use std::{
 };
 
 pub const OPTION_REFRESH: &'static str = "refresh";
+#[cfg(all(windows, feature = "personal"))]
+pub const OPTION_PERSONAL_DISPLAY_PROBE: &str = "personal-display-probe";
 
 mod static_refresh;
+#[cfg(feature = "personal")]
+mod personal_budget;
+
+#[cfg(feature = "personal")]
+use super::video_qos::DataSaver;
+
+#[cfg(feature = "personal")]
+struct PersonalVideoPolicy {
+    save_data: DataSaver,
+    stream_kbps: Option<std::num::NonZeroU32>,
+    #[cfg(all(windows, feature = "hwcodec"))]
+    nvenc_nominal_fps: Option<u32>,
+    #[cfg(all(windows, feature = "vram"))]
+    high_refresh_capture: bool,
+}
 
 #[cfg(windows)]
 const DXGI_RECOVERY_LIMIT: usize = 3;
@@ -119,8 +136,15 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetched = (i32, Option<Instant>);
+#[cfg(not(all(windows, feature = "personal")))]
+type FrameFetchedNotifierSender = UnboundedSender<FrameFetched>;
+#[cfg(not(all(windows, feature = "personal")))]
+type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<FrameFetched>>>;
+#[cfg(all(windows, feature = "personal"))]
+type FrameFetchedNotifierSender = mpsc::Sender<FrameFetched>;
+#[cfg(all(windows, feature = "personal"))]
+type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<FrameFetched>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -177,6 +201,8 @@ struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    #[cfg(feature = "personal")]
+    byte_budget: personal_budget::FrameByteBudget,
 }
 
 impl VideoFrameController {
@@ -185,11 +211,17 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            #[cfg(feature = "personal")]
+            byte_budget: Default::default(),
         }
     }
 
     fn reset(&mut self) {
         self.send_conn_ids.clear();
+        #[cfg(feature = "personal")]
+        {
+            self.byte_budget = Default::default();
+        }
     }
 
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
@@ -203,6 +235,32 @@ impl VideoFrameController {
         }
     }
 
+    #[cfg(all(windows, feature = "personal"))]
+    fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+        if self.send_conn_ids.is_empty() {
+            return;
+        }
+        let receiver = FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+            .map(|notifier| notifier.1.clone());
+        let Some(receiver) = receiver else {
+            return;
+        };
+        // The capture service runs on a dedicated OS thread.
+        let receiver = receiver.lock().unwrap();
+        if let Ok(first) = receiver.recv_timeout(Duration::from_millis(timeout_millis)) {
+            for (id, instant) in std::iter::once(first).chain(receiver.try_iter()) {
+                if let Some(tm) = instant {
+                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                }
+                fetched_conn_ids.insert(id);
+            }
+        }
+    }
+
+    #[cfg(not(all(windows, feature = "personal")))]
     #[tokio::main(flavor = "current_thread")]
     async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
@@ -279,6 +337,8 @@ pub struct VideoService {
     source: VideoSource,
     #[cfg(windows)]
     dxgi_recovery_state: Arc<Mutex<DxgiRecoveryState>>,
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    wgc_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Deref for VideoService {
@@ -305,8 +365,16 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            #[cfg(all(windows, feature = "personal"))]
+            {
+                let (tx, rx) = mpsc::channel();
+                (tx, Arc::new(Mutex::new(rx)))
+            }
+            #[cfg(not(all(windows, feature = "personal")))]
+            {
+                let (tx, rx) = unbounded_channel();
+                (tx, Arc::new(TokioMutex::new(rx)))
+            }
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -314,6 +382,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         source,
         #[cfg(windows)]
         dxgi_recovery_state: Arc::new(Mutex::new(DxgiRecoveryState::new())),
+        #[cfg(all(windows, feature = "personal", feature = "vram"))]
+        wgc_failed: Default::default(),
     };
     GenericService::run(&vs, run);
     vs.sp
@@ -650,14 +720,35 @@ fn run(vs: VideoService) -> ResultType<()> {
         c.set_gdi();
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
+    #[cfg(feature = "personal")]
+    video_qos.set_personal_dimensions(&sp.name(), c.width as u32, c.height as u32);
     let mut spf = video_qos.spf();
+    #[cfg(not(feature = "personal"))]
     let mut quality = video_qos.ratio();
+    #[cfg(feature = "personal")]
+    let mut quality = video_qos.personal_stream_ratio(c.width as u32, c.height as u32);
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
     );
+    #[cfg(feature = "personal")]
+    let stream_kbps = video_qos.personal_stream_budget_kbps();
+    #[cfg(feature = "personal")]
+    let mut personal_policy = PersonalVideoPolicy {
+        save_data: video_qos.data_saver(record_incoming),
+        stream_kbps,
+        #[cfg(all(windows, feature = "hwcodec"))]
+        nvenc_nominal_fps: video_qos.personal_limited_nvenc_fps(
+            (c.width as u32, c.height as u32),
+            record_incoming,
+        ),
+        #[cfg(all(windows, feature = "vram"))]
+        high_refresh_capture: video_qos.personal_prefers_high_refresh_capture(),
+    };
     let client_record = video_qos.record();
     drop(video_qos);
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    let active_nvenc_fps = personal_policy.nvenc_nominal_fps.filter(|_| vs.source.is_monitor());
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -667,6 +758,8 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_portable_service_running,
         vs.source,
         display_idx,
+        #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+        active_nvenc_fps,
     ) {
         Ok(result) => result,
         Err(err) => {
@@ -687,9 +780,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                 last_portable_service_running,
                 vs.source,
                 display_idx,
+                #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+                active_nvenc_fps,
             )?
         }
     };
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    let supports_budgeted_nvenc =
+        vs.source.is_monitor() && Encoder::supports_nvenc_fps(&encoder_cfg);
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
@@ -709,6 +807,48 @@ fn run(vs: VideoService) -> ResultType<()> {
     if sp.is_option_true(OPTION_REFRESH) {
         sp.set_option_bool(OPTION_REFRESH, false);
     }
+    #[cfg(all(windows, feature = "personal"))]
+    let mut display_probe = sp.get_option(OPTION_PERSONAL_DISPLAY_PROBE)
+        .and_then(|value| value.parse::<u64>().ok()).unwrap_or_default();
+
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    let (wgc_eligible, wgc_requested, wgc_active) = {
+        use base::config::keys::OPTION_PERSONAL_DESKTOP_CAPTURE;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let eligible = vs.source.is_monitor()
+            && !last_portable_service_running
+            && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+            && !client_record
+            && !record_incoming
+            && !c.is_gdi()
+            && encoder.input_texture()
+            && matches!(&encoder_cfg, EncoderCfg::VRAM(_))
+            && Encoder::supports_nvenc_fps(&encoder_cfg)
+            && !vs.wgc_failed.load(Relaxed)
+            && matches!(
+                Config::get_option(OPTION_PERSONAL_DESKTOP_CAPTURE).as_str(),
+                "" | "auto"
+            );
+        let requested = eligible && personal_policy.high_refresh_capture;
+        let active = requested
+            && display_probe == 0
+            && !SCREENSHOTS.lock().unwrap().contains_key(&(vs.source, display_idx))
+            && match c.try_use_wgc() {
+                Ok(true) => {
+                    log::info!("Using Windows Graphics Capture for display {display_idx}");
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    log::warn!("WGC startup failed for display {display_idx}, using DXGI: {error}");
+                    false
+                }
+            };
+        (eligible, requested, active)
+    };
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    let wgc_after_display_probe = wgc_requested && display_probe != 0;
 
     let mut frame_controller = VideoFrameController::new(display_idx);
 
@@ -716,6 +856,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    if wgc_active {
+        try_gdi = 0;
+    }
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -743,9 +887,17 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_width,
         capture_height,
     );
+    #[cfg(feature = "personal")]
+    let supports_h264_filler = static_refresh.supports_h264_filler();
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    #[cfg(all(windows, feature = "personal"))]
+    let mut high_fps_pacer = personal_budget::HighFpsPacer::default();
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    let mut wgc_pacer = personal_budget::HighFpsPacer::default();
 
     while sp.ok() {
+        #[cfg(all(windows, feature = "personal"))]
+        let frame_cycle_started = Instant::now();
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         check_qos(
@@ -758,7 +910,24 @@ fn run(vs: VideoService) -> ResultType<()> {
             &sp.name(),
             #[cfg(feature = "personal")]
             (capture_width as u32, capture_height as u32),
+            #[cfg(feature = "personal")]
+            &mut personal_policy,
+            #[cfg(feature = "personal")]
+            record_incoming,
         )?;
+        #[cfg(feature = "personal")]
+        let pack_h264_filler = supports_h264_filler && personal_policy.save_data != DataSaver::Off;
+        #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+        if supports_budgeted_nvenc && active_nvenc_fps != personal_policy.nvenc_nominal_fps {
+            log::trace!("switch to change the budgeted NVENC frame rate");
+            return Ok(());
+        }
+        #[cfg(all(windows, feature = "personal", feature = "vram"))]
+        if (wgc_active && !personal_policy.high_refresh_capture)
+            || (wgc_eligible && !wgc_requested && personal_policy.high_refresh_capture)
+        {
+            return Ok(());
+        }
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
@@ -808,6 +977,15 @@ fn run(vs: VideoService) -> ResultType<()> {
         let now = time::Instant::now();
         if vs.source.is_monitor() && last_check_displays.elapsed().as_millis() > 1000 {
             last_check_displays = now;
+            #[cfg(all(windows, feature = "personal", feature = "vram"))]
+            if wgc_after_display_probe
+                && personal_policy.high_refresh_capture
+                && sp
+                    .get_option(OPTION_PERSONAL_DISPLAY_PROBE)
+                    .map_or(true, |value| value.is_empty())
+            {
+                return Ok(());
+            }
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
             try_broadcast_display_changed(&sp, display_idx, &c, false)?;
@@ -817,6 +995,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        #[cfg(all(windows, feature = "personal", feature = "vram"))]
+        let mut wgc_frame_sent = false;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -882,8 +1062,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                         &mut encoder_warmed_up,
                         capture_width,
                         capture_height,
+                        #[cfg(all(windows, feature = "personal"))]
+                        &mut display_probe,
+                        #[cfg(feature = "personal")]
+                        pack_h264_filler,
                     )?;
                     static_refresh.on_frame_encoded(&result);
+                    #[cfg(feature = "personal")]
+                    {
+                        frame_controller.byte_budget.charge(result.sent_bytes);
+                        #[cfg(all(windows, feature = "vram"))]
+                        {
+                            wgc_frame_sent = wgc_active && result.sent_bytes > 0;
+                        }
+                    }
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
                 }
@@ -902,6 +1094,12 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                #[cfg(all(windows, feature = "personal", feature = "vram"))]
+                if wgc_active && first_frame && start.elapsed() >= DXGI_RECOVERY_FRAME_GRACE {
+                    vs.wgc_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    log::warn!("WGC produced no startup frame for display {display_idx}, using DXGI");
+                    return Ok(());
+                }
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -936,7 +1134,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
-                        let send_conn_ids = handle_one_frame(
+                        let result = handle_one_frame(
                             display_idx,
                             &sp,
                             EncodeInput::YUV(&yuv),
@@ -948,13 +1146,22 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                        )?
-                        .send_conn_ids;
-                        static_refresh.on_encoded(!send_conn_ids.is_empty());
-                        frame_controller.set_send(now, send_conn_ids);
+                            #[cfg(all(windows, feature = "personal"))]
+                            &mut display_probe,
+                            #[cfg(feature = "personal")]
+                            pack_h264_filler,
+                        )?;
+                        static_refresh.on_encoded(!result.send_conn_ids.is_empty());
+                        #[cfg(feature = "personal")]
+                        {
+                            frame_controller.byte_budget.charge(result.sent_bytes);
+                        }
+                        frame_controller.set_send(now, result.send_conn_ids);
                         send_counter += 1;
                     }
                 }
+                #[cfg(feature = "personal")]
+                static_refresh.set_data_saver(personal_policy.save_data);
                 static_refresh.try_encode(
                     &yuv,
                     spf,
@@ -966,6 +1173,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                 )?;
             }
             Err(err) => {
+                #[cfg(all(windows, feature = "personal", feature = "vram"))]
+                if wgc_active {
+                    vs.wgc_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    log::warn!("WGC capture failed for display {display_idx}, using DXGI: {err}");
+                    return Ok(());
+                }
                 #[cfg(windows)]
                 // The display-change check can restart capture before error handling below.
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
@@ -1024,14 +1237,76 @@ fn run(vs: VideoService) -> ResultType<()> {
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
         let elapsed = now.elapsed();
+        #[cfg(all(windows, feature = "personal", feature = "vram"))]
+        {
+            if wgc_frame_sent
+                && personal_policy.stream_kbps.is_none()
+                && spf <= Duration::from_secs_f32(1.0 / 240.0)
+            {
+                high_fps_pacer = Default::default();
+                let finished = Instant::now();
+                let remaining = wgc_pacer.remaining_on_phase(frame_cycle_started, finished, spf);
+                if !remaining.is_zero() {
+                    if spf <= Duration::from_secs_f32(1.0 / 280.0) {
+                        personal_budget::wait_with_short_tail(finished + remaining);
+                    } else {
+                        std::thread::sleep(remaining);
+                    }
+                }
+                continue;
+            }
+            wgc_pacer = Default::default();
+        }
+        let remaining = spf.saturating_sub(elapsed);
+        #[cfg(all(windows, feature = "personal"))]
+        let remaining = if spf < Duration::from_millis(16) {
+            high_fps_pacer.remaining(frame_cycle_started, Instant::now(), spf)
+        } else {
+            high_fps_pacer = Default::default();
+            remaining
+        };
+        #[cfg(feature = "personal")]
+        if let Some(first_limit) = personal_policy.stream_kbps {
+            wait_for_personal_budget(&sp, &frame_controller.byte_budget, first_limit, now, remaining);
+            continue;
+        }
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
     }
 
+    #[cfg(all(windows, feature = "personal", feature = "vram"))]
+    vs.wgc_failed.store(false, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+#[cfg(feature = "personal")]
+fn wait_for_personal_budget(
+    service: &GenericService,
+    budget: &personal_budget::FrameByteBudget,
+    initial_limit: std::num::NonZeroU32,
+    started: Instant,
+    capture_delay: Duration,
+) {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(16);
+    let mut limit = Some(initial_limit);
+    let deadline = Instant::now() + capture_delay;
+    while service.ok() && !service.is_option_true(OPTION_REFRESH) {
+        let now = Instant::now();
+        let delay = budget
+            .remaining(limit, started, now)
+            .max(deadline.saturating_duration_since(now));
+        if delay.is_zero() {
+            return;
+        }
+        std::thread::sleep(delay.min(CHECK_INTERVAL));
+        if delay <= CHECK_INTERVAL {
+            return;
+        }
+        limit = VIDEO_QOS.lock().unwrap().personal_stream_budget_kbps();
+    }
 }
 
 struct Raii {
@@ -1075,6 +1350,8 @@ fn setup_encoder(
     last_portable_service_running: bool,
     source: VideoSource,
     display_idx: usize,
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    nvenc_nominal_fps: Option<u32>,
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
@@ -1094,6 +1371,12 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    let encoder = match nvenc_nominal_fps {
+        Some(fps) => Encoder::new_with_nvenc_fps(encoder_cfg.clone(), use_i444, fps)?,
+        None => Encoder::new(encoder_cfg.clone(), use_i444)?,
+    };
+    #[cfg(not(all(windows, feature = "personal", feature = "hwcodec")))]
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
@@ -1275,6 +1558,26 @@ fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     !cfg!(target_os = "macos") || unfed || warmed_up || latency_free
 }
 
+#[cfg(feature = "personal")]
+fn send_budgeted_video_frame(
+    sp: &GenericService,
+    message: Message,
+    pack_h264_filler: bool,
+) -> (HashSet<i32>, u64) {
+    use hbb_common::protobuf::Message as _;
+    let size = message.compute_size();
+    if pack_h264_filler {
+        if let Some(frame) = crate::personal::video_filler::pack(message.video_frame()) {
+            let mut packed = message.clone();
+            packed.set_video_frame(frame);
+            let packed_size = packed.compute_size();
+            let qos = VIDEO_QOS.lock().unwrap();
+            return sp.send_personal_video_frame((message, size), (packed, packed_size), &qos);
+        }
+    }
+    (sp.send_video_frame(message), size)
+}
+
 #[inline]
 fn handle_one_frame(
     display: usize,
@@ -1288,6 +1591,10 @@ fn handle_one_frame(
     encoder_warmed_up: &mut bool,
     width: usize,
     height: usize,
+    #[cfg(all(windows, feature = "personal"))]
+    display_probe: &mut u64,
+    #[cfg(feature = "personal")]
+    pack_h264_filler: bool,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
         // so that new sub and old sub share the same encoder after switch
@@ -1299,12 +1606,50 @@ fn handle_one_frame(
     })?;
 
     let mut send_conn_ids: HashSet<i32> = Default::default();
+    #[cfg(feature = "personal")]
+    let mut sent_bytes = 0;
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
+            #[cfg(all(windows, feature = "personal"))]
+            if *display_probe != 0 {
+                use base::message_proto::video_frame::Union::*;
+                if matches!(&vf.union, Some(Vp8s(frames) | Vp9s(frames) | Av1s(frames) | H264s(frames) | H265s(frames))
+                    if frames.frames.iter().any(|frame| frame.key))
+                {
+                    vf.personal_display_probe = std::mem::take(display_probe);
+                }
+            }
+            #[cfg(feature = "personal")]
+            if !*encoder_warmed_up {
+                let report = serde_json::json!({
+                    "type": "encoded_size", "display": display, "width": width, "height": height
+                });
+                #[cfg(windows)]
+                let report = {
+                    let mut report = report;
+                    if sp.name() == get_service_name(VideoSource::Monitor, display) {
+                        if let Some(info) = display_service::get_display_info(display) {
+                            match crate::platform::windows::current_personal_display_mode(&info.name) {
+                                Ok(mode) if mode.hz > 1 => {
+                                    report["display_width"] = mode.width.into();
+                                    report["display_height"] = mode.height.into();
+                                    report["display_hz"] = mode.hz.into();
+                                }
+                                Ok(_) => {}
+                                Err(error) => hbb_common::throttled_log!(
+                                    Duration::from_secs(5), warn, "Read Windows display mode: {error}"
+                                ),
+                            }
+                        }
+                    }
+                    report
+                };
+                sp.send(crate::personal::session::message(report.to_string()));
+            }
             *encoder_warmed_up = true;
             vf.display = display as _;
             let mut msg = Message::new();
@@ -1314,7 +1659,19 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
-            send_conn_ids = sp.send_video_frame(msg);
+            #[cfg(feature = "personal")]
+            let (recipients, message_size) = send_budgeted_video_frame(sp, msg, pack_h264_filler);
+            #[cfg(feature = "personal")]
+            {
+                send_conn_ids = recipients;
+                if !send_conn_ids.is_empty() {
+                    sent_bytes = message_size;
+                }
+            }
+            #[cfg(not(feature = "personal"))]
+            {
+                send_conn_ids = sp.send_video_frame(msg);
+            }
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
@@ -1351,6 +1708,8 @@ fn handle_one_frame(
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
         vpx_no_output,
+        #[cfg(feature = "personal")]
+        sent_bytes,
     })
 }
 
@@ -1474,13 +1833,31 @@ fn check_qos(
     name: &str,
     #[cfg(feature = "personal")]
     dimensions: (u32, u32),
+    #[cfg(feature = "personal")]
+    personal_policy: &mut PersonalVideoPolicy,
+    #[cfg(feature = "personal")]
+    record_incoming: bool,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    #[cfg(not(feature = "personal"))]
     let desired = video_qos.ratio();
     #[cfg(feature = "personal")]
-    let desired = video_qos.personal_ratio_cap(dimensions.0, dimensions.1)
-        .map_or(desired, |cap| desired.min(cap));
+    let desired = video_qos.personal_stream_ratio(dimensions.0, dimensions.1);
+    #[cfg(feature = "personal")]
+    {
+        personal_policy.save_data = video_qos.data_saver(record_incoming);
+        personal_policy.stream_kbps = video_qos.personal_stream_budget_kbps();
+        #[cfg(all(windows, feature = "vram"))]
+        {
+            personal_policy.high_refresh_capture = video_qos.personal_prefers_high_refresh_capture();
+        }
+    }
+    #[cfg(all(windows, feature = "personal", feature = "hwcodec"))]
+    {
+        personal_policy.nvenc_nominal_fps =
+            video_qos.personal_limited_nvenc_fps(dimensions, record_incoming);
+    }
     if *ratio != desired {
         *ratio = desired;
         if encoder.support_changing_quality() {

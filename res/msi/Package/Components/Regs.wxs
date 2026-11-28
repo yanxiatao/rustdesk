@@ -30,6 +30,17 @@
 
 		<!-- Regs for shortcuts are defined in "Fragments/ShortcutProperties.wxs" -->
 		<!-- Component that persists the property values to the registry so they are available during an upgrade/modify -->
+		<?if $(var.Product) = "RustDeskPersonal" ?>
+		<Property Id="PERSONAL_SCM_START" Secure="yes">
+			<RegistrySearch Id="PersonalScmStart" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\$(var.Product)" Name="Start" Type="raw" />
+		</Property>
+		<Property Id="PERSONAL_SAVED_SERVICE_MODE" Secure="yes">
+			<RegistrySearch Id="PersonalSavedServiceMode" Root="HKLM" Key="Software\$(var.Product)\InstallState\$(var.Product)" Name="ServiceStartMode" Type="raw" Bitness="always64" />
+		</Property>
+		<Property Id="PersonalServiceMode" Value="auto" />
+		<SetProperty Id="PersonalServiceMode" Value="demand" After="AppSearch" Sequence="execute" Condition="PERSONAL_SCM_START = &quot;#3&quot; OR (NOT PERSONAL_SCM_START AND PERSONAL_SAVED_SERVICE_MODE = &quot;demand&quot;)" />
+		<SetProperty Action="SetPersonalServiceDisabled" Id="PersonalServiceMode" Value="disabled" After="AppSearch" Sequence="execute" Condition="PERSONAL_SCM_START = &quot;#4&quot; OR (NOT PERSONAL_SCM_START AND PERSONAL_SAVED_SERVICE_MODE = &quot;disabled&quot;)" />
+		<?endif ?>
 		<Property Id="CURRENT_SHARE_RDP" Secure="yes">
 			<RegistrySearch Id="CurrentShareRdpSearch" Root="HKLM" Key="Software\$(var.Product)\InstallState\$(var.Product)" Name="share_rdp" Type="raw" />
 		</Property>
@@ -88,6 +99,9 @@
 					<RegistryValue Type="string" Name="BuildDate" Value="$(var.BuildDate)" />
 					<RegistryValue Type="string" Name="share_rdp" Value="[SHARE_RDP]" />
 					<RegistryValue Type="string" Name="InstallLocation" Value="[INSTALLFOLDER_INNER]" />
+					<?if $(var.Product) = "RustDeskPersonal" ?>
+					<RegistryValue Type="string" Name="ServiceStartMode" Value="[PersonalServiceMode]" />
+					<?endif ?>
 					<RegistryValue Type="integer" Name="WindowsInstaller" Value="1" />
 					<RegistryValue Type="string" Name="MsiProductCode" Value="[ProductCode]" KeyPath="yes" />
 					<!--$InstallStateStart$-->
