@@ -904,6 +904,8 @@ impl InvokeUiSession for FlutterHandler {
         }
         for (_, session) in self.session_handlers.read().unwrap().iter() {
             if session.renderer.on_texture(display, texture) {
+                #[cfg(all(windows, feature = "personal"))]
+                log::trace!(target: "personal_video", "stage=texture_submitted display={display}");
                 if let Some(stream) = &session.event_stream {
                     stream.add(EventToUI::Texture(display, true));
                 }

@@ -37,6 +37,8 @@ message VideoFrame {
   int32 display = 14;
   // The controlled peer sends this on a new keyframe only to the mode requester.
   uint64 personal_display_probe = 15;
+  // Cumulative video bytes reserved on this connection, echoed on the feedback channel.
+  fixed64 personal_video_receipt = 16;
 }
 
 message DisplayInfo {
@@ -880,6 +882,7 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    bool enable_personal_video_receipts = 40;
   }
 }
 
@@ -1020,6 +1023,8 @@ message PersonalMicFrame {
 }
 
 message Message {
+  // Personal TCP relay cumulative video receipt. Can accompany reverse input.
+  fixed64 personal_relay_video_receipt = 37;
   oneof union {
     SignedId signed_id = 3;
     PublicKey public_key = 4;

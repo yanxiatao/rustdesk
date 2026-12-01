@@ -7,7 +7,26 @@ mod profile;
 pub(crate) mod session;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod stream_policy;
+
+#[cfg(windows)]
+pub(crate) fn trace_video_frame(stage: &str, video: &base::message_proto::VideoFrame) {
+    use base::message_proto::video_frame::Union::*;
+    if let Some(Vp8s(frames) | Vp9s(frames) | Av1s(frames) | H264s(frames) | H265s(frames)) =
+        video.union.as_ref()
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let timestamp = START.get_or_init(std::time::Instant::now).elapsed().as_micros();
+        for frame in &frames.frames {
+            hbb_common::log::trace!(
+                target: "personal_video",
+                "stage={stage} display={} pts_ms={} key={} local_us={timestamp}",
+                video.display, frame.pts, frame.key,
+            );
+        }
+    }
+}
 pub(crate) mod video_filler;
+pub(crate) mod video_receipts;
 #[cfg(windows)]
 pub(crate) mod gamepad;
 

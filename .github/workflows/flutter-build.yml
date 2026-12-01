@@ -387,6 +387,13 @@ jobs:
           # Its Windows tests run nowhere else.
           cargo test --locked --release -p clipboard
 
+      - name: Run Windows personal weak-link video tests
+        if: ${{ inputs.personal-client && matrix.job.arch == 'x86_64' }}
+        shell: bash
+        run: |
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+          cargo test --locked --release --lib --features "$FEATURES" personal_weak_video_
+
       - name: find Runner.res
         # Windows: find Runner.res (compiled from ./flutter/windows/runner/Runner.rc), copy to ./Runner.res
         # Runner.rc does not contain actual version, but Runner.res does

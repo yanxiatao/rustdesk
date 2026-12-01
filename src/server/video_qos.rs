@@ -279,6 +279,8 @@ struct UserData {
     personal_desktop: bool,
     #[cfg(feature = "personal")]
     personal_bitrate_kbps: Option<u32>,
+    #[cfg(all(windows, feature = "personal"))]
+    personal_write_limit: Option<(u32, Instant)>,
     #[cfg(feature = "personal")]
     personal_data_saver: bool,
     #[cfg(feature = "personal")]
@@ -359,7 +361,39 @@ impl VideoQoS {
         if let Some(user) = self.users.get_mut(&id) {
             // An authorized personal desktop sets a limit even in automatic mode (None).
             user.personal_desktop = true;
+            #[cfg(windows)]
+            if user.personal_bitrate_kbps != limit {
+                user.personal_write_limit = None;
+            }
             user.personal_bitrate_kbps = limit;
+        }
+    }
+
+    #[cfg(all(windows, feature = "personal"))]
+    pub(super) fn personal_video_write(&mut self, id: i32, bytes: u32, elapsed: Duration) {
+        let now = self.now();
+        let Some(user) = self.users.get_mut(&id) else {
+            return;
+        };
+        let Some(requested) = user.personal_bitrate_kbps else {
+            return;
+        };
+
+        if elapsed >= Duration::from_millis(120) {
+            if bytes < 16 * 1024 {
+                return;
+            }
+            // A slow write measures local backpressure, not RTT. Leave headroom for
+            // transport overhead and other traffic sharing the connection.
+            let kbps = ((u128::from(bytes) * 6) / elapsed.as_millis())
+                .clamp(u128::from(requested.min(256)), u128::from(requested)) as u32;
+            let next = user.personal_write_limit.map_or(kbps, |(limit, _)| limit.min(kbps));
+            user.personal_write_limit = (next < requested).then_some((next, now));
+        } else if let Some((limit, changed)) = user.personal_write_limit {
+            if now.saturating_duration_since(changed) >= Duration::from_secs(1) {
+                let next = limit.saturating_add((limit / 4).max(64));
+                user.personal_write_limit = (next < requested).then_some((next, now));
+            }
         }
     }
 
@@ -440,6 +474,15 @@ impl VideoQoS {
     #[cfg(feature = "personal")]
     pub fn personal_stream_budget_kbps(&self) -> Option<std::num::NonZeroU32> {
         let budget = self.personal_session_budget_kbps()?.get();
+        #[cfg(windows)]
+        let budget = if self.record() {
+            budget
+        } else {
+            self.users
+                .values()
+                .filter_map(|user| user.personal_write_limit.map(|(limit, _)| limit))
+                .fold(budget, u32::min)
+        };
         std::num::NonZeroU32::new((budget / self.displays.len().max(1) as u32).max(1))
     }
 
@@ -1144,6 +1187,24 @@ mod tests {
         }
         assert_eq!(qos.fps(), FPS);
         qos
+    }
+
+    #[cfg(all(windows, feature = "personal"))]
+    #[test]
+    fn personal_weak_video_reduces_the_budget_and_restores_it_after_drain() {
+        let mut qos = stable_qos();
+        qos.personal_bitrate_limit(1, Some(8000));
+        assert_eq!(qos.personal_stream_budget_kbps().map(|v| v.get()), Some(8000));
+        qos.personal_video_write(1, 60_000, Duration::from_millis(240));
+        assert_eq!(qos.personal_stream_budget_kbps().map(|v| v.get()), Some(1500));
+        qos.user_record(1, true);
+        assert_eq!(qos.personal_stream_budget_kbps().map(|v| v.get()), Some(8000));
+        qos.user_record(1, false);
+        for _ in 0..8 {
+            qos.advance_ms(1000);
+            qos.personal_video_write(1, 3000, Duration::from_millis(10));
+        }
+        assert_eq!(qos.personal_stream_budget_kbps().map(|v| v.get()), Some(8000));
     }
 
     #[test]

@@ -104,6 +104,10 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(feature = "personal")]
     video_message_bytes: usize,
     #[cfg(feature = "personal")]
+    video_receipts: Option<hbb_common::tokio::sync::watch::Sender<u64>>,
+    #[cfg(feature = "personal")]
+    relay_feedback: Option<crate::personal::video_receipts::RelayFeedback>,
+    #[cfg(feature = "personal")]
     video_frames_received: HashMap<usize, usize>,
     video_format: CodecFormat,
     elevation_requested: bool,
@@ -159,6 +163,10 @@ impl<T: InvokeUiSession> Remote<T> {
             data_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "personal")]
             video_message_bytes: 0,
+            #[cfg(feature = "personal")]
+            video_receipts: None,
+            #[cfg(feature = "personal")]
+            relay_feedback: None,
             #[cfg(feature = "personal")]
             video_frames_received: HashMap::new(),
             video_format: CodecFormat::Unknown,
@@ -280,6 +288,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 let share_video_buffer = direct
                     && conn_type == ConnType::DEFAULT_CONN
                     && matches!(peer, Stream::WebRTC(_));
+                #[cfg(feature = "personal")]
+                let personal_receipts_allowed = self.handler.is_default() && transport._personal.is_some();
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));
@@ -322,7 +332,31 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut peer_gone = false;
 
                 loop {
+                    #[cfg(feature = "personal")]
+                    let relay_receipt_due = self.relay_feedback.as_ref()
+                        .and_then(|feedback| feedback.deadline())
+                        .filter(|_| self.receiver.is_empty());
                     tokio::select! {
+                        _ = async {
+                            #[cfg(feature = "personal")]
+                            if let Some(deadline) = relay_receipt_due {
+                                time::sleep_until(deadline).await;
+                                return;
+                            }
+                            std::future::pending::<()>().await
+                        } => {
+                            #[cfg(feature = "personal")]
+                            if let Some(feedback) = &mut self.relay_feedback {
+                                if self.receiver.is_empty() {
+                                    let mut receipt = Message::new();
+                                    feedback.attach(&mut receipt);
+                                    if let Err(err) = peer.send(&receipt).await {
+                                        self.handler.on_establish_connection_error(err.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -342,6 +376,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                             &mut peer,
                                             #[cfg(feature = "personal")]
                                             share_video_buffer,
+                                            #[cfg(feature = "personal")]
+                                            personal_receipts_allowed,
                                         ).await {
                                             break
                                         }
@@ -941,7 +977,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 if !self.prepare_personal_microphone(&msg) {
                     return true;
                 }
-                let msg = self.trusted_device.outgoing(msg);
+                #[allow(unused_mut)]
+                let mut msg = self.trusted_device.outgoing(msg);
                 // The Flutter clipboard broadcast is process-wide, so a clipboard can reach this
                 // round's queue before the round has logged in; it is dropped here, on the round
                 // itself.
@@ -989,6 +1026,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => {}
                     },
                     _ => {}
+                }
+                #[cfg(feature = "personal")]
+                if let Some(feedback) = &mut self.relay_feedback {
+                    feedback.attach(&mut msg);
                 }
                 allow_err!(peer.send(&msg).await);
             }
@@ -1907,6 +1948,7 @@ impl<T: InvokeUiSession> Remote<T> {
         data: hbb_common::bytes::BytesMut,
         peer: &mut Stream,
         #[cfg(feature = "personal")] share_video_buffer: bool,
+        #[cfg(feature = "personal")] personal_receipts_allowed: bool,
     ) -> bool {
         #[cfg(feature = "personal")]
         let data_len = data.len();
@@ -1932,9 +1974,28 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::VideoFrame(vf)) => {
+                    #[cfg(all(windows, feature = "personal"))]
+                    if log::log_enabled!(target: "personal_video", log::Level::Trace) {
+                        crate::personal::trace_video_frame("received", &vf);
+                    }
                     #[cfg(feature = "personal")]
                     {
                         self.video_message_bytes += data_len;
+                        if vf.personal_video_receipt != 0 {
+                            if let Some(sender) = &self.video_receipts {
+                                let sequence = vf.personal_video_receipt;
+                                sender.send_if_modified(|latest| {
+                                    if sequence <= *latest {
+                                        return false;
+                                    }
+                                    *latest = sequence;
+                                    true
+                                });
+                            }
+                            if let Some(feedback) = &mut self.relay_feedback {
+                                feedback.observe(vf.personal_video_receipt);
+                            }
+                        }
                         let frames = match vf.union.as_ref() {
                             Some(
                             video_frame::Union::Vp8s(frames) | video_frame::Union::Vp9s(frames)
@@ -2015,6 +2076,46 @@ impl<T: InvokeUiSession> Remote<T> {
                             if !self.check_terminal_support(&peer_version) {
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                 return false;
+                            }
+                        }
+                        #[cfg(feature = "personal")]
+                        if personal_receipts_allowed && self.relay_feedback.is_none()
+                            && matches!(peer, Stream::Tcp(stream) if stream.is_secured())
+                            && serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
+                                .is_ok_and(|value| value[crate::personal::video_receipts::RELAY_CAPABILITY].as_bool() == Some(true))
+                        {
+                            let mut misc = Misc::new();
+                            misc.set_enable_personal_video_receipts(true);
+                            let mut request = Message::new();
+                            request.set_misc(misc);
+                            if let Err(err) = peer.send(&request).await {
+                                log::warn!("Enable personal TCP receipt: {err:#}");
+                                return false;
+                            }
+                            self.relay_feedback = Some(Default::default());
+                        }
+                        #[cfg(feature = "personal")]
+                        if share_video_buffer && personal_receipts_allowed && self.video_receipts.is_none()
+                            && serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
+                                .is_ok_and(|value| value[crate::personal::video_receipts::CAPABILITY].as_bool() == Some(true))
+                        {
+                            if let Stream::WebRTC(stream) = peer {
+                                let channel = match crate::personal::video_receipts::open(stream).await {
+                                    Ok(channel) => channel,
+                                    Err(err) => {
+                                        log::warn!("Open personal video receipt channel: {err:#}");
+                                        return false;
+                                    }
+                                };
+                                self.video_receipts = Some(crate::personal::video_receipts::send_receipts(channel));
+                                let mut misc = Misc::new();
+                                misc.set_enable_personal_video_receipts(true);
+                                let mut request = Message::new();
+                                request.set_misc(misc);
+                                if let Err(err) = peer.send(&request).await {
+                                    log::warn!("Enable personal video receipt channel: {err:#}");
+                                    return false;
+                                }
                             }
                         }
                         self.handler.handle_peer_info(pi);

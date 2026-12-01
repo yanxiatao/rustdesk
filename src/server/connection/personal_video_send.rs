@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use base::message_proto::{video_frame::Union, Message};
 use hbb_common::{
     anyhow::{anyhow, ensure, Context},
+    log,
     protobuf::Message as _,
-    tokio::{self, sync::mpsc},
+    tokio::{self, sync::mpsc, time::Instant},
     webrtc::WebRTCStream,
     ResultType,
 };
@@ -13,6 +14,102 @@ const MIN_KEYFRAME_BYTES: u32 = 2 * 128 * 1024;
 pub(super) const LOW_BANDWIDTH_KBPS: u32 = 8_000;
 
 type QueuedVideo = (tokio::time::Instant, Arc<Message>);
+
+const MAX_QUEUED_VIDEO_AGE: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+pub(super) struct VideoFreshness {
+    needs_keyframe: HashSet<i32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VideoAdmission {
+    Send,
+    Drop,
+    Refresh(usize),
+}
+
+impl VideoFreshness {
+    pub(super) fn admit(
+        &mut self,
+        message: &Message,
+        age: Duration,
+        expire: bool,
+    ) -> VideoAdmission {
+        if !expire && self.needs_keyframe.is_empty() {
+            return VideoAdmission::Send;
+        }
+        let video = message.video_frame();
+        let encoded = match video.union.as_ref() {
+            Some(
+                Union::Vp8s(frames)
+                | Union::Vp9s(frames)
+                | Union::Av1s(frames)
+                | Union::H264s(frames)
+                | Union::H265s(frames),
+            ) => frames,
+            _ => {
+                self.needs_keyframe.remove(&video.display);
+                return VideoAdmission::Send;
+            }
+        };
+        let key = encoded.frames.first().is_some_and(|frame| frame.key);
+        if expire && age >= MAX_QUEUED_VIDEO_AGE && video.personal_display_probe == 0 {
+            let newly_waiting = self.needs_keyframe.insert(video.display);
+            return if newly_waiting || key {
+                VideoAdmission::Refresh(video.display as usize)
+            } else {
+                VideoAdmission::Drop
+            };
+        }
+        if key {
+            self.needs_keyframe.remove(&video.display);
+        } else if self.needs_keyframe.contains(&video.display) {
+            return VideoAdmission::Drop;
+        }
+        VideoAdmission::Send
+    }
+}
+
+pub(super) struct WeakVideoWrite {
+    queued_at: Instant,
+    started_at: Instant,
+    display: usize,
+    bytes: u32,
+}
+
+impl WeakVideoWrite {
+    pub(super) fn new(queued_at: Instant, message: &Message) -> Self {
+        Self {
+            queued_at,
+            started_at: Instant::now(),
+            display: message.video_frame().display as usize,
+            bytes: message.cached_size(),
+        }
+    }
+
+    pub(super) fn finish(self, connection: i32) {
+        let elapsed = self.started_at.elapsed();
+        let queue_age = self.started_at.saturating_duration_since(self.queued_at);
+        if self.bytes > 0 {
+            crate::server::video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .personal_video_write(connection, self.bytes, elapsed);
+        }
+        crate::server::video_service::notify_video_frame_fetched(
+            self.display,
+            connection,
+            Some(self.queued_at.into()),
+        );
+        log::trace!(
+            target: "personal_video",
+            "Personal video sent: id={connection}, display={}, bytes={}, queued={queue_age:?}, write={elapsed:?}",
+            self.display,
+            self.bytes,
+        );
+    }
+}
 
 pub(super) async fn prefetch_while_sending(
     write: impl std::future::Future<Output = ResultType<()>>,
@@ -117,6 +214,47 @@ impl Drop for VideoSender {
 mod tests {
     use super::*;
     use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
+
+    #[test]
+    fn personal_weak_video_waits_for_a_new_keyframe_only_on_the_affected_display() {
+        fn frame(display: i32, key: bool) -> Message {
+            let mut message = Message::new();
+            let video = message.mut_video_frame();
+            video.display = display;
+            video.set_h265s(EncodedVideoFrames {
+                frames: vec![EncodedVideoFrame {
+                    key,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            message
+        }
+
+        let mut freshness = VideoFreshness::default();
+        assert_eq!(
+            freshness.admit(&frame(2, false), MAX_QUEUED_VIDEO_AGE, true),
+            VideoAdmission::Refresh(2)
+        );
+        assert_eq!(
+            freshness.admit(&frame(2, false), Duration::ZERO, false),
+            VideoAdmission::Drop
+        );
+        assert_eq!(
+            freshness.admit(&frame(3, false), Duration::ZERO, true),
+            VideoAdmission::Send
+        );
+        let mut probe = frame(2, true);
+        probe.mut_video_frame().personal_display_probe = 7;
+        assert_eq!(
+            freshness.admit(&probe, MAX_QUEUED_VIDEO_AGE, true),
+            VideoAdmission::Send
+        );
+        assert_eq!(
+            freshness.admit(&frame(2, false), Duration::ZERO, true),
+            VideoAdmission::Send
+        );
+    }
 
     #[tokio::test]
     async fn blocked_write_accepts_only_one_next_message_and_preserves_order() {

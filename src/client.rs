@@ -4253,6 +4253,10 @@ pub fn start_video_thread<F, T>(
                             vf
                         };
                         let display = vf.display as usize;
+                        #[cfg(all(windows, feature = "personal"))]
+                        if log::log_enabled!(target: "personal_video", log::Level::Trace) {
+                            crate::personal::trace_video_frame("decode_input", &vf);
+                        }
                         #[cfg(feature = "personal")]
                         if vf.personal_display_probe != 0 {
                             // Only a newly opened decoder can prove the new format. An old
@@ -4343,6 +4347,8 @@ pub fn start_video_thread<F, T>(
                             );
                             match result {
                                 Ok(true) => {
+                                    #[cfg(all(windows, feature = "personal"))]
+                                    log::trace!(target: "personal_video", "stage=decode_output display={display} elapsed_us={}", start.elapsed().as_micros());
                                     #[cfg(feature = "personal")]
                                     {
                                         let size = if pixelbuffer {

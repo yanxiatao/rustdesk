@@ -1001,6 +1001,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    #[cfg(all(windows, feature = "personal"))]
+                    log::trace!(target: "personal_video", "stage=captured display={display_idx} pts_ms={ms} capture_us={}", now.elapsed().as_micros());
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1652,6 +1654,10 @@ fn handle_one_frame(
             }
             *encoder_warmed_up = true;
             vf.display = display as _;
+            #[cfg(all(windows, feature = "personal"))]
+            if log::log_enabled!(target: "personal_video", log::Level::Trace) {
+                crate::personal::trace_video_frame("encoded", &vf);
+            }
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder

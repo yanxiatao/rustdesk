@@ -81,6 +81,8 @@ mod personal;
 #[cfg(all(feature = "personal", windows))]
 mod personal_video_send;
 #[cfg(all(feature = "personal", windows))]
+mod personal_relay_send;
+#[cfg(all(feature = "personal", windows))]
 mod microphone;
 
 const FAILURE_IDX_ID_WHITELIST: usize = 2;
@@ -383,6 +385,13 @@ pub struct Connection {
     #[cfg(all(feature = "personal", windows))]
     personal_low_bandwidth: bool,
     #[cfg(all(feature = "personal", windows))]
+    relay_receipts: Option<crate::personal::video_receipts::window::Window>,
+    #[cfg(all(feature = "personal", windows))]
+    personal_receipts: Option<(
+        hbb_common::webrtc::WebRTCFeedback,
+        crate::personal::video_receipts::window::Window,
+    )>,
+    #[cfg(all(feature = "personal", windows))]
     extension_display: Option<crate::virtual_display_manager::personal_display::ExtensionDisplay>,
     #[cfg(all(feature = "personal", windows))]
     pending_personal_display: Option<personal::PendingDisplay>,
@@ -625,6 +634,10 @@ impl Connection {
             authorized: false,
             #[cfg(all(feature = "personal", windows))]
             personal_low_bandwidth: false,
+            #[cfg(all(feature = "personal", windows))]
+            relay_receipts: None,
+            #[cfg(all(feature = "personal", windows))]
+            personal_receipts: None,
             #[cfg(feature = "personal")]
             personal_grant,
             #[cfg(all(feature = "personal", windows))]
@@ -764,6 +777,14 @@ impl Connection {
         let mut personal_video_sender: Option<personal_video_send::VideoSender> = None;
         #[cfg(all(feature = "personal", windows))]
         let mut prefetched_video = None;
+        #[cfg(all(feature = "personal", windows))]
+        let mut video_freshness = personal_video_send::VideoFreshness::default();
+        #[cfg(all(feature = "personal", windows))]
+        let mut waiting_video: Option<(Instant, Arc<Message>)> = None;
+        #[cfg(all(feature = "personal", windows))]
+        let mut weak_video_write: Option<personal_video_send::WeakVideoWrite> = None;
+        #[cfg(all(feature = "personal", windows))]
+        let mut relay_video_deadline: Option<Instant> = None;
         let notify_fetched = |instant: Instant, value: &Message| {
             if let Some(message::Union::VideoFrame(vf)) = &value.union {
                 video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
@@ -798,9 +819,32 @@ impl Connection {
 
         loop {
             #[cfg(all(feature = "personal", windows))]
+            let receipts = &conn.personal_receipts;
+            #[cfg(all(feature = "personal", windows))]
+            let receipt_pending = receipts.as_ref().is_some_and(|(_, window)| window.has_pending());
+            #[cfg(not(all(feature = "personal", windows)))]
+            let receipt_pending = false;
+            #[cfg(all(feature = "personal", windows))]
+            let relay_receipt_deadline = conn.relay_receipts.as_ref().and_then(|window| window.deadline());
+            #[cfg(all(feature = "personal", windows))]
+            let waiting_credit = waiting_video.as_ref().is_some_and(|(_, value)| {
+                let window = if personal_direct && conn.personal_low_bandwidth {
+                    receipts.as_ref().map(|(_, window)| window)
+                } else {
+                    conn.relay_receipts.as_ref()
+                };
+                window.is_some_and(|window| !window.can_send(value.cached_size()))
+            }) && !video_service::VIDEO_QOS.lock().unwrap().record();
+            #[cfg(not(all(feature = "personal", windows)))]
+            let waiting_credit = false;
+            #[cfg(all(feature = "personal", windows))]
             let display_deadline = conn.pending_personal_display.as_ref().map(|pending| pending.deadline);
             #[cfg(all(feature = "personal", windows))]
-            let sending_video = personal_video_sender.as_ref().is_some_and(|sender| sender.is_sending());
+            let sending_webrtc_video = personal_video_sender.as_ref().is_some_and(|sender| sender.is_sending());
+            #[cfg(not(all(feature = "personal", windows)))]
+            let sending_webrtc_video = false;
+            #[cfg(all(feature = "personal", windows))]
+            let sending_video = sending_webrtc_video || relay_video_deadline.is_some();
             #[cfg(not(all(feature = "personal", windows)))]
             let sending_video = false;
             #[cfg(all(feature = "personal", windows))]
@@ -1138,7 +1182,33 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                peer_event = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let (Some(deadline), Stream::Tcp(stream)) = (relay_video_deadline, &mut conn.stream) {
+                        return match time::timeout_at(deadline, personal_relay_send::next_while_flushing(stream)).await {
+                            Ok(event) => event,
+                            Err(err) => std::ops::ControlFlow::Break(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, err))),
+                        };
+                    }
+                    std::ops::ControlFlow::<std::io::Result<()>, _>::Continue(conn.stream.next().await)
+                } => {
+                    let res = match peer_event {
+                        std::ops::ControlFlow::Continue(packet) => packet,
+                        std::ops::ControlFlow::Break(result) => {
+                            if let Err(err) = result {
+                                conn.on_close(&err.to_string(), false).await;
+                                break;
+                            }
+                            #[cfg(all(feature = "personal", windows))]
+                            {
+                                relay_video_deadline = None;
+                                if let Some(write) = weak_video_write.take() {
+                                    write.finish(id);
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1149,6 +1219,10 @@ impl Connection {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    #[cfg(all(feature = "personal", windows))]
+                                    if let Some(window) = conn.relay_receipts.as_mut() {
+                                        window.confirm(msg_in.personal_relay_video_receipt);
+                                    }
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -1198,24 +1272,115 @@ impl Connection {
                         return sender.finish().await;
                     }
                     std::future::pending::<ResultType<()>>().await
-                }, if sending_video => {
+                }, if sending_webrtc_video => {
                     if let Err(err) = result {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(write) = weak_video_write.take() {
+                        write.finish(id);
+                    }
                 }
+                _ = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(deadline) = relay_receipt_deadline {
+                        time::sleep_until(deadline).await;
+                        return;
+                    }
+                    std::future::pending::<()>().await
+                } => {
+                    conn.on_close("Personal TCP video receipt timed out", false).await;
+                    break;
+                },
+                receipt = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some((channel, window)) = receipts.as_ref() {
+                        return window.receive(channel).await;
+                    }
+                    std::future::pending::<ResultType<u64>>().await
+                }, if receipt_pending => {
+                    #[cfg(all(feature = "personal", windows))]
+                    match receipt {
+                        Ok(receipt) => {
+                            if let Some((_, window)) = conn.personal_receipts.as_mut() {
+                                window.confirm(receipt);
+                            }
+                        }
+                        Err(err) => {
+                            conn.on_close(&format!("Personal video receipt failed: {err:#}"), false).await;
+                            break;
+                        }
+                    }
+                    #[cfg(not(all(feature = "personal", windows)))]
+                    let _ = receipt;
+                },
                 Some((instant, value)) = async {
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(next) = waiting_video.take() {
+                        return Some(next);
+                    }
                     #[cfg(all(feature = "personal", windows))]
                     if let Some(next) = prefetched_video.take() {
                         return Some(next);
                     }
                     rx_video.recv().await
-                }, if !sending_video => {
-                    if !already_fetched && !conn.video_ack_required {
+                }, if !sending_video && !waiting_credit => {
+                    #[cfg(all(feature = "personal", windows))]
+                    let weak_video = !conn.video_ack_required && conn.is_authed_remote_conn()
+                        && conn.personal_grant.is_some() && (!personal_direct || conn.personal_low_bandwidth)
+                        && !video_service::VIDEO_QOS.lock().unwrap().record();
+                    #[cfg(not(all(feature = "personal", windows)))]
+                    let weak_video = false;
+                    #[cfg(all(feature = "personal", windows))]
+                    let use_receipts = weak_video && !already_fetched;
+                    #[cfg(all(feature = "personal", windows))]
+                    if use_receipts && conn.personal_receipts.as_ref().map(|(_, window)| window)
+                        .or(conn.relay_receipts.as_ref())
+                        .is_some_and(|window| !window.can_send(value.cached_size()))
+                    {
+                        waiting_video = Some((instant, value));
+                        continue;
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    {
+                        use personal_video_send::VideoAdmission;
+                        let age = instant.elapsed();
+                        let admission = video_freshness.admit(&value, age, weak_video);
+                        if admission != VideoAdmission::Send {
+                            if let VideoAdmission::Refresh(display) = admission {
+                                conn.refresh_video_display(Some(display));
+                            }
+                            if !already_fetched && !conn.video_ack_required {
+                                notify_fetched(instant, &value);
+                            }
+                            log::trace!(target: "personal_video", "Personal video dropped: id={id}, display={}, age={age:?}, {admission:?}", value.video_frame().display);
+                            continue;
+                        }
+                    }
+                    if !weak_video && !already_fetched && !conn.video_ack_required {
                         notify_fetched(instant, &value);
                     }
                     #[cfg(all(feature = "personal", windows))]
                     let value = conn.personal_video_message(value);
+                    #[cfg(all(feature = "personal", windows))]
+                    let value = if let Some(window) = conn.personal_receipts.as_mut().map(|(_, window)| window)
+                        .or(conn.relay_receipts.as_mut()).filter(|_| use_receipts)
+                    {
+                        let receipt = window.reserve(value.cached_size());
+                        let mut message = (*value).clone();
+                        message.mut_video_frame().personal_video_receipt = receipt;
+                        Arc::new(message)
+                    } else {
+                        value
+                    };
+                    #[cfg(all(feature = "personal", windows))]
+                    if log::log_enabled!(target: "personal_video", log::Level::Trace) {
+                        crate::personal::trace_video_frame("send_start", value.video_frame());
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    let weak_write = (weak_video && !already_fetched)
+                        .then(|| personal_video_send::WeakVideoWrite::new(instant, &value));
                     #[cfg(all(feature = "personal", windows))]
                     if personal_direct
                         && conn.is_authed_remote_conn()
@@ -1227,11 +1392,12 @@ impl Connection {
                                 conn.on_close(&err.to_string(), false).await;
                                 break;
                             }
+                            weak_video_write = weak_write;
                             continue;
                         }
                     }
                     #[cfg(all(feature = "personal", windows))]
-                    if personal_direct && !conn.video_ack_required && conn.is_authed_remote_conn()
+                    if personal_direct && !weak_video && !conn.video_ack_required && conn.is_authed_remote_conn()
                         && value.video_frame().has_h265s()
                         && {
                             let qos = video_service::VIDEO_QOS.lock().unwrap();
@@ -1247,9 +1413,25 @@ impl Connection {
                         }
                         continue;
                     }
+                    #[cfg(all(feature = "personal", windows))]
+                    if let (true, true, Stream::Tcp(stream)) =
+                        (weak_write.is_some(), conn.relay_receipts.is_some(), &mut conn.stream)
+                    {
+                        if let Err(err) = personal_relay_send::queue_video(stream, &value) {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
+                        relay_video_deadline = Some(Instant::now() + Duration::from_millis(SEND_TIMEOUT_VIDEO));
+                        weak_video_write = weak_write;
+                        continue;
+                    }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), false).await;
                         break;
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    if let Some(write) = weak_write {
+                        write.finish(id);
                     }
                 },
                 // Regular outgoing messages and delay probes share the WebRTC send gate.
@@ -2232,6 +2414,13 @@ impl Connection {
             if self.personal_grant.is_some() && self.is_remote() {
                 platform_additions.insert("personal_session".into(), json!(true));
                 platform_additions.insert("personal_virtual_mic".into(), json!(true));
+                if matches!(&self.stream, Stream::WebRTC(stream) if stream.is_secured()) {
+                    platform_additions.insert(crate::personal::video_receipts::CAPABILITY.into(), json!(true));
+                } else if self.personal_grant.as_ref().is_some_and(|grant| grant.relay_bitrate_kbps.is_some())
+                    && matches!(&self.stream, Stream::Tcp(stream) if stream.is_secured())
+                {
+                    platform_additions.insert(crate::personal::video_receipts::RELAY_CAPABILITY.into(), json!(true));
+                }
                 if virtual_display_manager::is_virtual_display_supported() {
                     platform_additions.insert("personal_display_modes".into(), json!(true));
                 }
@@ -4265,6 +4454,29 @@ impl Connection {
                             self.update_options(&o).await;
                         } else if let Some(option) = self.scoped_update_option_message(&o) {
                             self.update_options(&option).await;
+                        }
+                    }
+                    #[cfg(all(feature = "personal", windows))]
+                    Some(misc::Union::EnablePersonalVideoReceipts(true)) => {
+                        if self.personal_grant.is_some() && self.is_authed_remote_conn()
+                            && self.personal_receipts.is_none()
+                        {
+                            if self.relay_receipts.is_none()
+                                && matches!(&self.stream, Stream::Tcp(stream) if stream.is_secured())
+                            {
+                                if let Some(limit) = self.personal_grant.as_ref().and_then(|grant| grant.relay_bitrate_kbps) {
+                                    self.relay_receipts = Some(crate::personal::video_receipts::window::Window::relay(limit));
+                                }
+                            }
+                            if let Stream::WebRTC(stream) = &mut self.stream {
+                                match crate::personal::video_receipts::open(stream).await {
+                                    Ok(channel) => self.personal_receipts = Some((channel, Default::default())),
+                                    Err(err) => {
+                                        self.on_close(&format!("Open personal video receipt channel: {err:#}"), false).await;
+                                        return false;
+                                    }
+                                }
+                            }
                         }
                     }
                     Some(misc::Union::RefreshVideo(r)) => {
