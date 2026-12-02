@@ -160,6 +160,7 @@ impl Hub {
         let mut next = self.store.data.clone();
         let now = store::unix_time();
         next.codes.retain(|entry| entry.expires > now);
+        let mut replaced = None;
         let roles = match code {
             EnrollmentCode::Generated(code) => {
                 let entry = next
@@ -167,7 +168,18 @@ impl Hub {
                     .iter()
                     .position(|entry| store::verify(&code, &entry.verifier))
                     .ok_or(Rejection::Unauthorized)?;
-                next.codes.remove(entry).roles
+                let invitation = next.codes.remove(entry);
+                if let Some(verifier) = invitation.replace_verifier {
+                    // Bind recovery to the original credential even if a device ID is reused.
+                    let id = next.devices
+                        .iter()
+                        .find(|(_, device)| device.token_verifier == verifier)
+                        .map(|(id, _)| id.clone())
+                        .ok_or(Rejection::Conflict)?;
+                    next.devices.remove(&id);
+                    replaced = Some(id);
+                }
+                invitation.roles
             }
             EnrollmentCode::Fixed(code) => self
                 .store
@@ -204,7 +216,12 @@ impl Hub {
                 wake: None,
             },
         );
-        self.persist(next)?;
+        if let Some(old_id) = replaced {
+            self.update_devices(&old_id, next, true)?;
+            self.last_seen.remove(&old_id);
+        } else {
+            self.persist(next)?;
+        }
         log::info!("paired device {id}");
         Ok(Reply::Enrolled { token, roles })
     }

@@ -152,6 +152,8 @@ pub(super) async fn forget_local() -> ResultType<()> {
 
 async fn save(value: String) -> ResultType<()> {
     hbb_common::tokio::task::spawn_blocking(move || -> ResultType<()> {
+        let path = Config2::file();
+        let previous = stored_profile(&path)?;
         #[cfg(windows)]
         {
             let mut options = crate::ipc::get_options();
@@ -163,20 +165,55 @@ async fn save(value: String) -> ResultType<()> {
             crate::ipc::set_options(options)?;
         }
         Config::set_option(OPTION.to_owned(), value.clone());
-        if !value.is_empty() {
-            let mut stored = load_path::<Config2>(Config2::file());
-            if stored.options.get(OPTION) != Some(&value) {
-                log::warn!("Could not read back the saved personal pairing credential");
-                Config::set_option(
-                    OPTION.to_owned(),
-                    stored.options.remove(OPTION).unwrap_or_default(),
-                );
-                hbb_common::bail!("无法将个人版配对凭据保存到本机");
+        match stored_profile(&path) {
+            Ok(stored) if stored.as_ref() == (!value.is_empty()).then_some(&value) => Ok(()),
+            Ok(stored) => {
+                log::warn!("Personal pairing credential change was not persisted");
+                Config::set_option(OPTION.to_owned(), stored.unwrap_or_default());
+                hbb_common::bail!("本机配对凭据变更未保存");
+            }
+            Err(error) => {
+                log::warn!("Could not verify personal pairing credential change: {error:#}");
+                Config::set_option(OPTION.to_owned(), previous.unwrap_or_default());
+                Err(error)
             }
         }
-        Ok(())
     })
     .await?
+}
+
+fn stored_profile(path: &std::path::Path) -> ResultType<Option<String>> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("无法读取本机配对配置"),
+    };
+    #[derive(serde::Deserialize)]
+    struct DiskOptions {
+        #[serde(default)]
+        options: std::collections::HashMap<String, String>,
+    }
+    let mut config: DiskOptions = hbb_common::toml::from_str(&contents)
+        .map_err(|_| hbb_common::anyhow::anyhow!("无法解析本机配对配置"))?;
+    Ok(config.options.remove(OPTION))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_removed_credential_from_unreadable_options() -> ResultType<()> {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, format!("[options]\n{OPTION} = 'credential'\n"))?;
+        assert_eq!(stored_profile(&path)?.as_deref(), Some("credential"));
+        std::fs::write(&path, "options = false")?;
+        assert!(stored_profile(&path).is_err());
+        std::fs::write(&path, "[options]\n")?;
+        assert_eq!(stored_profile(&path)?, None);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

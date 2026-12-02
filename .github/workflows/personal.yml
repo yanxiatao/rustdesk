@@ -44,10 +44,24 @@ jobs:
           cp -r personal/openwrt personal/README.md LICENCE personal-output/
           readelf -h -l personal-output/rustdesk-personal-server
           if readelf -l personal-output/rustdesk-personal-server | grep -q INTERP; then exit 1; fi
+      - name: 打包并核验 OpenWrt 发行包
+        run: |
+          tar -cf rustdesk-personal-server-openwrt-arm64.tar -C personal-output .
+          archive=rustdesk-personal-server-openwrt-arm64.tar.gz
+          if command -v 7z >/dev/null; then
+            7z a -tgzip -mx=9 -mfb=258 -mpass=15 "$archive" "${archive%.gz}"
+          else
+            gzip -9 -c "${archive%.gz}" > "$archive"
+          fi
+          gzip -dc "$archive" | cmp - "${archive%.gz}"
+          mkdir personal-unpacked
+          tar -xzf "$archive" -C personal-unpacked
+          test -x personal-unpacked/rustdesk-personal-server
+          test -x personal-unpacked/openwrt/rustdesk-personal
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: rustdesk-personal-server-openwrt-arm64
-          path: personal-output/
+          path: rustdesk-personal-server-openwrt-arm64.tar.gz
           if-no-files-found: error
 
   clients:

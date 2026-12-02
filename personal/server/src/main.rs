@@ -7,7 +7,7 @@ mod tests;
 use anyhow::{bail, ensure, Context, Result};
 use hub::{ChannelId, Hub, Work};
 use rustdesk_personal_protocol::{
-    self as protocol, Access, Hello, Rejection, RelayHello, RelayReply, Reply, Request, Roles,
+    self as protocol, Access, Hello, Rejection, RelayHello, RelayReply, Reply, Request,
     Secret, CONTROL_PORT, LEASE_SECS, RELAY_PORT, VERSION,
 };
 use serde::Deserialize;
@@ -71,12 +71,20 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args
         .next()
-        .context("usage: rustdesk-personal-server <init|recover|serve> <state-dir>")?;
+        .context("usage: rustdesk-personal-server <init|recover|serve> <state-dir> [--replace <device-id> (recover only)]")?;
     if command == "--version" {
         println!("{}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let dir = PathBuf::from(args.next().context("missing state directory")?);
+    let replace_id = match args.next() {
+        Some(flag) if command == "recover" && flag == "--replace" => {
+            let id = args.next().context("--replace 需要设备 ID")?;
+            Some(id.into_string().map_err(|_| anyhow::anyhow!("无效的设备 ID"))?)
+        }
+        Some(_) => bail!("unexpected extra argument"),
+        None => None,
+    };
     ensure!(args.next().is_none(), "unexpected extra argument");
     if command == "init" || command == "recover" {
         let mut store = store::Store::open(&dir, command == "init")?;
@@ -86,11 +94,7 @@ fn run() -> Result<()> {
                 "state is already initialized"
             );
         }
-        let code = store.create_code(Roles {
-            admin: true,
-            control: true,
-            host: true,
-        })?;
+        let code = store.recovery_code(replace_id.as_deref())?;
         println!("{}", hex::encode(code));
         return Ok(());
     }

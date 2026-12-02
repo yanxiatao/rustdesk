@@ -574,9 +574,9 @@ async fn host_loop(profile: Profile, server: crate::server::ServerPtr) -> Result
                         });
                     }
                     Reply::Closed { session } => { sessions.remove(&session); }
-                    reply @ (Reply::Direct { session } | Reply::Signal { session, .. } | Reply::Relay { session, .. }) => {
+                    Reply::Direct { session } | Reply::Signal { session, .. } | Reply::Relay { session, .. } => {
                         if let Some(events) = sessions.get(&session) {
-                            if events.try_send(reply).is_err() {
+                            if events.try_send(message).is_err() {
                                 sessions.remove(&session);
                                 sender.send(Request::Close { session }).await?;
                             }
@@ -731,6 +731,16 @@ async fn next_host_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn expired_ui_request_cannot_deliver_its_command() {
+        let (worker, mut queue) = mpsc::channel(1);
+        assert!(submit_ui_command(&worker, "request".into(), Duration::ZERO).is_err());
+        let (start, command) = oneshot::channel();
+        assert!(queue.try_recv().unwrap().send(start).is_err());
+        assert!(command.blocking_recv().is_err());
+    }
 
     #[tokio::test]
     async fn new_controller_connects_to_one_shot_host() -> ResultType<()> {
@@ -958,22 +968,45 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
 type UiCommand = (String, std::sync::mpsc::SyncSender<String>);
 
 #[cfg(feature = "flutter")]
-static UI_COMMANDS: std::sync::Mutex<Option<mpsc::Sender<UiCommand>>> =
+type CommandSlot = std::sync::mpsc::SyncSender<oneshot::Sender<UiCommand>>;
+
+#[cfg(feature = "flutter")]
+static UI_COMMANDS: std::sync::Mutex<Option<mpsc::Sender<CommandSlot>>> =
     std::sync::Mutex::new(None);
 
 #[cfg(feature = "flutter")]
 pub fn ui_request(request: String) -> ResultType<String> {
     let tx = UI_COMMANDS.lock().unwrap().clone().context("Personal command worker is unavailable")?;
+    submit_ui_command(&tx, request, Duration::from_secs(25))
+}
+
+#[cfg(feature = "flutter")]
+fn submit_ui_command(
+    tx: &mpsc::Sender<CommandSlot>,
+    request: String,
+    queue_timeout: Duration,
+) -> ResultType<String> {
+    let (ready, slot) = std::sync::mpsc::sync_channel(1);
+    tx.try_send(ready).map_err(|_| anyhow!("Personal command worker is busy or unavailable"))?;
+    // The caller owns the command until the worker is ready to execute it.
+    let start = slot.recv_timeout(queue_timeout).context("管理命令未开始执行")?;
     let (reply, answer) = std::sync::mpsc::sync_channel(1);
-    tx.try_send((request, reply)).map_err(|_| anyhow!("Personal command worker is busy"))?;
-    Ok(answer.recv_timeout(Duration::from_secs(25))?)
+    start.send((request, reply)).map_err(|_| anyhow!("管理命令未开始执行"))?;
+    Ok(answer.recv().context("管理命令执行结果未知，请核对设备状态")?)
 }
 
 #[cfg(feature = "flutter")]
 pub async fn run_commands() {
     let (requests, mut receiver) = mpsc::channel(2);
     UI_COMMANDS.lock().unwrap().replace(requests);
-    while let Some((request, response)) = receiver.recv().await {
+    while let Some(ready) = receiver.recv().await {
+        let (start, command_rx) = oneshot::channel();
+        if ready.send(start).is_err() {
+            continue;
+        }
+        let Ok((request, response)) = command_rx.await else {
+            continue;
+        };
         let value = match command(&request).await {
             Ok(value) => value,
             Err(err) => serde_json::json!({ "error": err.to_string() }),

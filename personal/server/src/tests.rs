@@ -1,5 +1,5 @@
 use super::*;
-use protocol::{network, EnrollmentCode, RelaySide, SessionKind};
+use protocol::{network, EnrollmentCode, RelaySide, Roles, SessionKind};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use std::net::Ipv6Addr;
 
@@ -633,6 +633,56 @@ async fn last_administrator_keeps_pairing() -> Result<()> {
         .context("last administrator was allowed to unpair")?;
     assert_eq!(error.to_string(), Rejection::Conflict.to_string());
     f.connect("owner", token, false).await?;
+    Ok(())
+}
+
+#[test]
+fn recovery_replaces_only_the_selected_device_in_a_full_registry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = store::Store::open(dir.path(), true)?;
+    let owner = store.recovery_code(None)?;
+    let guest = Roles {
+        admin: false,
+        control: false,
+        host: true,
+    };
+    let mut invitations = Vec::new();
+    for key in 2..=store::MAX_DEVICES as u8 {
+        invitations.push((key, store.create_code(guest)?));
+    }
+    let mut hub = Hub::new(store, None, 8);
+    let enroll = |key: u8, code| Access::Enroll {
+        code,
+        id: key.to_string(),
+        public_key: [key; 32],
+        alias: String::new(),
+        platform: "Windows".into(),
+    };
+    hub.enroll(enroll(1, EnrollmentCode::Generated(owner)))?;
+    for (key, code) in invitations {
+        hub.enroll(enroll(key, EnrollmentCode::Generated(code)))?;
+    }
+    drop(hub);
+
+    let mut store = store::Store::open(dir.path(), false)?;
+    assert!(store.recovery_code(None).is_err());
+    assert!(store.recovery_code(Some("missing")).is_err());
+    let code = store.recovery_code(Some("1"))?;
+    drop(store);
+    let mut hub = Hub::new(store::Store::open(dir.path(), false)?, None, 8);
+    assert!(matches!(
+        hub.enroll(enroll(2, EnrollmentCode::Generated(code))),
+        Err(Rejection::Conflict)
+    ));
+    assert!(matches!(
+        hub.enroll(enroll(99, EnrollmentCode::Generated(code)))?,
+        Reply::Enrolled { roles, .. } if roles.admin
+    ));
+    drop(hub);
+    let stored = store::Store::open(dir.path(), false)?;
+    assert_eq!(stored.data.devices.len(), store::MAX_DEVICES);
+    assert!(!stored.data.devices.contains_key("1"));
+    assert!(stored.data.devices["99"].roles.admin);
     Ok(())
 }
 

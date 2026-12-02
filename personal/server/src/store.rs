@@ -41,6 +41,8 @@ pub struct PairCode {
     pub verifier: Secret,
     pub roles: Roles,
     pub expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_verifier: Option<Secret>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,6 +120,29 @@ impl Store {
     }
 
     pub fn create_code(&mut self, roles: Roles) -> Result<Secret> {
+        self.issue_code(roles, None)
+    }
+
+    pub fn recovery_code(&mut self, replace_id: Option<&str>) -> Result<Secret> {
+        let replace_verifier = if let Some(id) = replace_id {
+            let device = self.data.devices.get(id).context("找不到要替换的设备 ID")?;
+            Some(device.token_verifier)
+        } else {
+            ensure!(
+                self.data.devices.len() < MAX_DEVICES,
+                "设备已满，请在 recover <状态目录> 后加 --replace <丢失的设备 ID>"
+            );
+            None
+        };
+        let roles = Roles {
+            admin: true,
+            control: true,
+            host: true,
+        };
+        self.issue_code(roles, replace_verifier)
+    }
+
+    fn issue_code(&mut self, roles: Roles, replace_verifier: Option<Secret>) -> Result<Secret> {
         let mut next = self.data.clone();
         let now = unix_time();
         next.codes.retain(|entry| entry.expires > now);
@@ -129,6 +154,7 @@ impl Store {
             verifier: verifier(&code),
             roles,
             expires: now + CODE_TTL,
+            replace_verifier,
         });
         self.replace(next)?;
         Ok(code)
