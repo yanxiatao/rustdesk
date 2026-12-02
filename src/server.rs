@@ -151,6 +151,8 @@ pub fn new() -> ServerPtr {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        #[cfg(all(windows, feature = "personal"))]
+        server.add_service(Box::new(input_service::new_personal_cursor_tracking()));
         if !display_service::capture_cursor_embedded() {
             server.add_service(Box::new(input_service::new_cursor()));
             server.add_service(Box::new(input_service::new_pos()));

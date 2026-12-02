@@ -231,6 +231,7 @@ class RustDeskMultiWindowManager {
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    int? personalConnectStartedUs,
   }) async {
     var params = {
       "type": type.index,
@@ -252,6 +253,9 @@ class RustDeskMultiWindowManager {
     }
     if (loginMethod.isNotEmpty) {
       params['loginMethod'] = loginMethod;
+    }
+    if (personalConnectStartedUs != null) {
+      params['personalConnectStartedUs'] = personalConnectStartedUs;
     }
     final msg = jsonEncode(params);
 
@@ -278,6 +282,7 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    int? personalConnectStartedUs,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -289,6 +294,7 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
+      personalConnectStartedUs: personalConnectStartedUs,
     );
   }
 

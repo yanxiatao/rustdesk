@@ -299,6 +299,8 @@ fn should_disable_numlock(evt: &KeyEvent) -> bool {
 
 pub const NAME_CURSOR: &'static str = "mouse_cursor";
 pub const NAME_POS: &'static str = "mouse_pos";
+#[cfg(all(windows, feature = "personal"))]
+pub const NAME_PERSONAL_CURSOR_TRACKING: &str = "personal_cursor_tracking";
 pub const NAME_WINDOW_FOCUS: &'static str = "window_focus";
 #[derive(Clone)]
 pub struct MouseCursorService {
@@ -336,6 +338,31 @@ pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
     GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
+    svc.sp
+}
+
+#[cfg(all(windows, feature = "personal"))]
+pub fn new_personal_cursor_tracking() -> GenericService {
+    let svc = EmptyExtraFieldService::new(NAME_PERSONAL_CURSOR_TRACKING.to_owned(), true);
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, |sp, state| {
+        let (_, (x, y)) = *LATEST_SYS_CURSOR_POS.lock().unwrap();
+        if x == INVALID_CURSOR_POS || y == INVALID_CURSOR_POS {
+            return Ok(());
+        }
+        let position = || {
+            crate::personal::session::message(
+                serde_json::json!({"type": "cursor_tracking", "x": x, "y": y}).to_string(),
+            )
+        };
+        if state.cursor_pos != (x, y) {
+            sp.send(position());
+            state.cursor_pos = (x, y);
+        }
+        sp.snapshot(|new| {
+            new.send(position());
+            Ok(())
+        })
+    });
     svc.sp
 }
 

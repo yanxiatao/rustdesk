@@ -121,6 +121,16 @@ impl ConnectionRoundState {
         self.state = ConnectionState::Connected;
     }
 
+    #[cfg(all(
+        target_os = "android",
+        feature = "personal",
+        feature = "flutter",
+        feature = "hwcodec"
+    ))]
+    pub(crate) fn current_round(&self) -> u32 {
+        self.round
+    }
+
     pub fn is_round_gt(&self, round: u32) -> bool {
         if round == u32::MAX && self.round == 0 {
             true
@@ -1431,6 +1441,11 @@ impl<T: InvokeUiSession> Session<T> {
 
         let cloned = self.clone();
 
+        #[cfg(feature = "personal")]
+        if self.is_default() {
+            self.ui_handler.personal_connection_stage(round, "reconnecting");
+        }
+
         // override only if true
         if true == force_relay {
             let mut lc = self.lc.write().unwrap();
@@ -1819,6 +1834,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_privacy_mode(&self);
     fn set_permission(&self, name: &str, value: bool);
     fn close_success(&self);
+    #[cfg(feature = "personal")]
+    fn personal_connection_stage(&self, _round: u32, _stage: &str) {}
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
     fn set_fingerprint(&self, fingerprint: String);

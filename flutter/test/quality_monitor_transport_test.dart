@@ -1,7 +1,12 @@
+import 'dart:async';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/overlay.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/generated_bridge.dart' show RustdeskImpl;
 import 'package:flutter_hbb/mobile/pages/remote_page.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -76,7 +81,59 @@ class _MonitorBinding extends Fake implements RustdeskImpl {
   }
 }
 
+class _QualityBinding extends Fake implements RustdeskImpl {
+  String quality = kRemoteImageQualityBalanced;
+  final dataSaver = Completer<String>();
+
+  @override
+  Future<Int32List?> sessionGetCustomImageQuality(
+          {required UuidValue sessionId, dynamic hint}) async =>
+      Int32List.fromList([50]);
+
+  @override
+  Future<String?> sessionGetOption(
+          {required UuidValue sessionId, required String arg, dynamic hint}) async =>
+      '60';
+
+  @override
+  Future<String> sessionGetPeerOption(
+          {required UuidValue sessionId, required String name, dynamic hint}) async =>
+      name == 'personal-data-saver' ? await dataSaver.future : '';
+
+  @override
+  Future<void> sessionSetImageQuality(
+      {required UuidValue sessionId, required String value, dynamic hint}) async {
+    quality = value;
+  }
+}
+
 void main() {
+  testWidgets('退出会话页面后迟到的省流设置不会打开画质窗口', (tester) async {
+    final binding = _QualityBinding();
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final dialog = personalSessionQualityDialog(
+        tester.element(find.byType(Scaffold)), _FakeFFI());
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    binding.dataSaver.complete('Y');
+    await dialog;
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('取消个人版自定义画质保留均衡档位', (tester) async {
+    final binding = _QualityBinding()..dataSaver.complete('');
+    platformFFI.setBindingForTesting(binding);
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final dialog = personalSessionQualityDialog(
+        tester.element(find.byType(Scaffold)), _FakeFFI());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await dialog;
+    expect(binding.quality, kRemoteImageQualityBalanced);
+  });
+
   for (final viewOnly in [false, true]) {
     testWidgets('Android 三点菜单可${viewOnly ? '在仅观看时' : ''}开关连接详情',
         (tester) async {
@@ -150,6 +207,34 @@ void main() {
       expect(find.text('显示连接详情'), findsNothing);
       await tester.tap(find.text('原有操作'));
       await tester.pumpAndSettle();
+    }
+  });
+
+  testWidgets('普通版保留延迟采样，个人版静止时显示实际延迟', (tester) async {
+    for (final personal in [false, true]) {
+      final binding = _MonitorBinding()
+        ..personal = personal
+        ..show = true;
+      platformFFI.setBindingForTesting(binding);
+      final ffi = _FakeFFI();
+      final model = ffi.qualityMonitorModel;
+      ffi.ffiModel.pi.currentDisplay = 0;
+      await model.checkShowQualityMonitor(ffi.sessionId);
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: QualityMonitor(model)),
+      ));
+
+      model.updateQualityStatus({'fps': '{"0":0}', 'delay': '17'});
+      await tester.pump();
+      expect(find.text(personal ? '17 ms' : '0ms'), findsOneWidget);
+
+      for (var i = 0; i < 4; i++) {
+        model.updateQualityStatus({'speed': '0kB/s'});
+      }
+      await tester.pump();
+      expect(model.data.delay, personal ? isNull : '17');
+      expect(find.text(personal ? '17 ms' : '0ms'),
+          personal ? findsNothing : findsOneWidget);
     }
   });
 

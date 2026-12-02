@@ -12,6 +12,12 @@ pub struct QualityStatus {
     pub received_fps: Option<HashMap<usize, i32>>,
     #[cfg(feature = "personal")]
     pub requested_fps: Option<usize>,
+    #[cfg(feature = "personal")]
+    pub effective_fps: Option<usize>,
+    #[cfg(feature = "personal")]
+    pub image_quality: Option<String>,
+    #[cfg(feature = "personal")]
+    pub fps_limited_by_decoder: bool,
     #[cfg(all(target_os = "android", feature = "personal"))]
     pub personal_stream_policy: Option<&'static str>,
     pub fps: HashMap<usize, i32>,

@@ -201,10 +201,13 @@ pub async fn dial(
     target: &str,
     kind: SessionKind,
     force_relay: bool,
+    stage: impl Fn(&'static str),
 ) -> ResultType<(Stream, bool, Vec<u8>, Lease)> {
     let profile =
         profile::current()?.context("Pair this device with your personal server first")?;
+    stage("authenticating");
     let (mut wire, _) = profile.auth(false).await?;
+    stage("requesting");
     let grant = Grant::read(
         network::call(
             &mut wire,
@@ -219,6 +222,7 @@ pub async fn dial(
         bail!("Unexpected personal session grant scope");
     }
 
+    stage("negotiating");
     let mut pcs = None;
     let mut direct_endpoint = None;
     let mut reader = protocol::Reader::default();
@@ -244,6 +248,7 @@ pub async fn dial(
         direct_endpoint = Some(pc.take()?);
         stream
     } else {
+        stage("relay");
         send(
             &mut wire,
             &Request::UseRelay {
@@ -875,6 +880,7 @@ async fn wake(mac: [u8; 6]) -> ResultType<()> {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
     Status,
+    InvitationFingerprint { ca_der: String },
     Enroll { input: profile::Enrollment },
     Forget,
     ForgetLocal,
@@ -899,9 +905,16 @@ pub async fn command(value: &str) -> ResultType<serde_json::Value> {
             Ok(serde_json::json!({
                 "paired": current.is_some(),
                 "host": current.as_ref().map(|profile| profile.host.as_str()),
+                "ca_public_der": current.as_ref().map(|profile| crate::encode64(&profile.ca_der)),
                 "control_port": current.as_ref().map_or(protocol::CONTROL_PORT, |p| p.control_port),
                 "relay_port": current.as_ref().map_or(protocol::RELAY_PORT, |p| p.relay_port),
             }))
+        }
+        Command::InvitationFingerprint { ca_der } => {
+            use sha2::{Digest, Sha256};
+            let certificate = crate::decode64(ca_der.trim())?;
+            hbb_common::anyhow::ensure!(!certificate.is_empty(), "缺少服务器证书");
+            Ok(serde_json::json!({ "fingerprint": hex::encode(Sha256::digest(certificate)) }))
         }
         Command::Enroll { input } => {
             profile::enroll(input).await?;

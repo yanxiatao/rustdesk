@@ -637,6 +637,64 @@ async fn last_administrator_keeps_pairing() -> Result<()> {
 }
 
 #[test]
+fn one_time_invitation_expires_and_cannot_be_reused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = store::Store::open(dir.path(), true)?;
+    let roles = Roles {
+        admin: false,
+        control: true,
+        host: false,
+    };
+    let valid = store.create_code(roles)?;
+    let expired = store.create_code(roles)?;
+    store.data.codes.last_mut().context("missing test invitation")?.expires = 0;
+    let mut hub = Hub::new(store, None, 8);
+    let enrollment = |code, id: &str, key| Access::Enroll {
+        code: EnrollmentCode::Generated(code),
+        id: id.into(),
+        public_key: [key; 32],
+        alias: "Phone".into(),
+        platform: "Android".into(),
+    };
+    assert!(matches!(
+        hub.enroll(enrollment(expired, "old", 1)),
+        Err(Rejection::Unauthorized)
+    ));
+    assert!(matches!(
+        hub.enroll(enrollment(valid, "phone", 2))?,
+        Reply::Enrolled { roles: granted, .. } if granted == roles
+    ));
+    assert!(matches!(
+        hub.enroll(enrollment(valid, "another", 3)),
+        Err(Rejection::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn untrusted_invitation_does_not_consume_the_code() -> Result<()> {
+    let server = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let unrelated = Fixture::start(Ipv4Addr::LOCALHOST.into()).await?;
+    let ip = server.control.ip().to_string();
+    let rejected = network::open_control(
+        &ip,
+        server.control.port(),
+        unrelated.root.clone(),
+        Access::Enroll {
+            id: "phone".into(),
+            code: EnrollmentCode::Generated(server.owner),
+            public_key: [1; 32],
+            alias: "phone".into(),
+            platform: "Android".into(),
+        },
+    )
+    .await;
+    assert!(rejected.is_err());
+    server.enroll("phone", server.owner, [1; 32]).await?;
+    Ok(())
+}
+
+#[test]
 fn paired_device_survives_server_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = store::Store::open(dir.path(), true)?;
@@ -688,5 +746,39 @@ fn paired_device_survives_server_restart() -> Result<()> {
         alias: "Phone".into(),
         platform: "Android".into(),
     })?, Reply::Enrolled { roles: restored, .. } if restored == roles));
+    Ok(())
+}
+
+#[test]
+fn lost_first_admin_enrollment_reply_can_be_retried_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let roles = Roles { admin: true, control: true, host: false };
+    let mut store = store::Store::open(dir.path(), true)?;
+    let code = store.create_code(roles)?;
+    let attempt = |public_key, retry_key| Access::EnrollRecoverable {
+        code: EnrollmentCode::Generated(code),
+        id: "owner".into(),
+        public_key,
+        alias: "First administrator".into(),
+        platform: "Windows".into(),
+        retry_key,
+    };
+    let mut hub = Hub::new(store, None, 8);
+    hub.enroll(attempt([1; 32], [2; 32]))?;
+    drop(hub);
+
+    let mut hub = Hub::new(store::Store::open(dir.path(), false)?, None, 8);
+    assert!(matches!(hub.enroll(attempt([1; 32], [3; 32])), Err(Rejection::Unauthorized)));
+    assert!(matches!(hub.enroll(attempt([3; 32], [2; 32])), Err(Rejection::Unauthorized)));
+    let Reply::Enrolled { token, .. } = hub.enroll(attempt([1; 32], [2; 32]))? else {
+        bail!("retry did not return the saved credential");
+    };
+    let (_, authenticated_roles) = hub.authenticate(
+        Access::Authenticate { id: "owner".into(), token, listen: false, trickle_ice: false },
+        mpsc::channel(2).0,
+        mpsc::channel(1).0,
+        Ipv4Addr::LOCALHOST.into(),
+    )?;
+    assert_eq!(authenticated_roles, roles);
     Ok(())
 }

@@ -222,15 +222,30 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
+        #[cfg(feature = "personal")]
+        let connection = {
+            let ui = self.handler.ui_handler.clone();
+            Client::start_personal(
+                &self.handler.get_id(),
+                conn_type,
+                self.handler.clone(),
+                move |stage| {
+                    if conn_type == ConnType::DEFAULT_CONN {
+                        ui.personal_connection_stage(round, stage);
+                    }
+                },
+            ).await
+        };
+        #[cfg(not(feature = "personal"))]
+        let connection = Client::start(
             &self.handler.get_id(),
             key,
             token,
             conn_type,
             self.handler.clone(),
         )
-        .await
-        {
+        .await;
+        match connection {
             Ok(((mut peer, direct, pk, transport, stream_type), (feedback, rendezvous_server))) => {
                 #[cfg(all(target_os = "android", feature = "personal"))]
                 {
@@ -270,6 +285,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
+                #[cfg(feature = "personal")]
+                if conn_type == ConnType::DEFAULT_CONN {
+                    self.handler.ui_handler.personal_connection_stage(round, "login");
+                }
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 if !is_secured
@@ -378,6 +397,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                             share_video_buffer,
                                             #[cfg(feature = "personal")]
                                             personal_receipts_allowed,
+                                            #[cfg(feature = "personal")]
+                                            round,
                                         ).await {
                                             break
                                         }
@@ -508,8 +529,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .map(|(&display, frames)| (display, (std::mem::take(frames) as u128 * 1000 / elapsed) as i32))
                                 .collect();
                             #[cfg(feature = "personal")]
-                            let requested_fps = *self.handler.lc.read().unwrap().custom_fps.lock().unwrap();
+                            let (requested_fps, negotiated_fps) =
+                                self.handler.lc.read().unwrap().personal_status_fps();
                             self.fps_control(direct, fps.clone(), &mut peer).await;
+                            #[cfg(feature = "personal")]
+                            let effective_fps = self.last_auto_fps.unwrap_or(negotiated_fps).min(negotiated_fps);
                             #[cfg(all(target_os = "android", feature = "personal"))]
                             let personal_stream_policy = if let Some(stream) = self.personal_stream.as_mut() {
                                 let fps = received_fps.values().copied().max().unwrap_or_default().max(0) as u32;
@@ -539,7 +563,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 #[cfg(feature = "personal")]
                                 received_fps: Some(received_fps),
                                 #[cfg(feature = "personal")]
-                                requested_fps,
+                                requested_fps: Some(requested_fps),
+                                #[cfg(feature = "personal")]
+                                effective_fps: Some(effective_fps),
+                                #[cfg(feature = "personal")]
+                                image_quality: Some(self.handler.get_image_quality()),
+                                #[cfg(feature = "personal")]
+                                fps_limited_by_decoder: effective_fps < negotiated_fps,
                                 fps,
                                 chroma,
                                 codec_format,
@@ -571,6 +601,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
+                #[cfg(feature = "personal")]
+                if conn_type == ConnType::DEFAULT_CONN {
+                    self.handler.ui_handler.personal_connection_stage(round, "failed");
+                }
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
@@ -1949,6 +1983,7 @@ impl<T: InvokeUiSession> Remote<T> {
         peer: &mut Stream,
         #[cfg(feature = "personal")] share_video_buffer: bool,
         #[cfg(feature = "personal")] personal_receipts_allowed: bool,
+        #[cfg(feature = "personal")] round: u32,
     ) -> bool {
         #[cfg(feature = "personal")]
         let data_len = data.len();
@@ -2017,7 +2052,11 @@ impl<T: InvokeUiSession> Remote<T> {
 
                     let display = vf.display as usize;
                     if !self.video_threads.contains_key(&display) {
-                        self.new_video_thread(display);
+                        self.new_video_thread(
+                            display,
+                            #[cfg(feature = "personal")]
+                            round,
+                        );
                     }
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
@@ -2117,6 +2156,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                     return false;
                                 }
                             }
+                        }
+                        #[cfg(feature = "personal")]
+                        if personal_receipts_allowed && !self.is_connected {
+                            self.handler.ui_handler.personal_connection_stage(round, "waiting_image");
                         }
                         self.handler.handle_peer_info(pi);
                         #[cfg(feature = "personal")]
@@ -3269,7 +3312,11 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    fn new_video_thread(&mut self, display: usize) {
+    fn new_video_thread(
+        &mut self,
+        display: usize,
+        #[cfg(feature = "personal")] round: u32,
+    ) {
         let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
@@ -3286,6 +3333,8 @@ impl<T: InvokeUiSession> Remote<T> {
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
             self.handler.clone(),
+            #[cfg(feature = "personal")]
+            round,
             display,
             video_receiver,
             video_queue,
@@ -3835,6 +3884,7 @@ mod tests {
                     .unwrap()
                     .insert(keys::OPTION_CUSTOM_FPS.into(), saved.into());
                 assert_eq!(handler.personal_profile_fps(), Some(expected));
+                assert_eq!(handler.personal_status_fps(), (30, 30));
             }
         }
         OVERWRITE_DISPLAY_SETTINGS.write().unwrap().insert(key.into(), "240".into());
@@ -3843,9 +3893,12 @@ mod tests {
         let mut handler = crate::client::LoginConfigHandler::default();
         handler.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, None, "");
         let first = handler.personal_profile_fps();
+        assert_eq!(handler.get_option_message(true).unwrap().custom_fps, 144);
+        assert_eq!(handler.personal_status_fps(), (240, 144));
         handler.handle_peer_info(&PeerInfo::default());
         let saved = handler.load_config().options.get(keys::OPTION_CUSTOM_FPS).cloned();
         handler.set_custom_fps(90, true);
+        assert_eq!(handler.personal_status_fps(), (90, 90));
         handler.handle_peer_info(&PeerInfo::default());
         let explicit = handler.personal_profile_fps();
         PeerConfig::remove(&id);

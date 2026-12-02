@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../common.dart';
 import '../../models/personal_model.dart';
+import '../../mobile/pages/scan_page.dart';
 
 Future<bool> showPersonalServerSettings(
     BuildContext context, ServerConfig initial) async {
@@ -38,6 +40,8 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
   bool _unreadableProfile = false;
   bool _admin = false;
   bool _busy = false;
+  bool _scanned = false;
+  String? _publicCa;
   String? _error;
   String? _notice;
 
@@ -94,6 +98,7 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
         final status = await personalCommand({'op': 'status'});
         if (!mounted) return;
         final paired = status['paired'] == true;
+        _publicCa = status['ca_public_der'] as String?;
         if (paired && status['host'] is String) {
           _host.text = status['host'] as String;
         }
@@ -118,7 +123,49 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
     return port;
   }
 
+  Future<void> _scanInvite() async {
+    final text = await Navigator.of(context).push<String>(MaterialPageRoute(
+      builder: (_) => const ScanPage(returnPersonalInvitation: true),
+    ));
+    if (!mounted || text == null) return;
+    try {
+      final invite = PersonalPairingInvitation.decode(text);
+      setState(() {
+        _host.text = invite.host;
+        _controlPort.text = invite.controlPort.toString();
+        _relayPort.text = invite.relayPort.toString();
+        _ca.text = invite.ca;
+        _code.text = invite.code;
+        _scanned = true;
+        _error = null;
+      });
+    } on FormatException {
+      setState(() => _error = '无法读取个人版配对邀请');
+    }
+  }
+
   Future<void> _enroll() => _run(() async {
+        if (_scanned) {
+          final result = await personalCommand({
+            'op': 'invitation_fingerprint',
+            'ca_der': _ca.text.trim(),
+          });
+          if (!mounted) return;
+          final name = _alias.text.trim();
+          final confirmed = await _confirm(
+            '确认配对',
+            '服务器：${_host.text.trim()}:${_controlPort.text.trim()}\n'
+            'CA SHA-256 指纹：${result['fingerprint']}\n'
+            '本机名称：${name.isEmpty ? '使用设备默认名称' : name}\n'
+            '请向邀请者核对服务器和指纹。',
+            confirmLabel: '确认并配对',
+          );
+          if (!mounted) return;
+          if (!confirmed) {
+            _code.clear();
+            return;
+          }
+        }
         await personalCommand({
           'op': 'enroll',
           'input': {
@@ -151,11 +198,26 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
         final code = (result['reply']['code'] as List)
             .map((value) => (value as int).toRadixString(16).padLeft(2, '0'))
             .join();
+        final ca = _publicCa;
+        final controlPort = _port('控制端口', _controlPort.text);
+        final relayPort = _port('中继端口', _relayPort.text);
+        final invitation = ca == null || controlPort == null || relayPort == null
+            ? null
+            : PersonalPairingInvitation(
+                _host.text.trim(), controlPort, relayPort, ca, code).encode();
         await showDialog<void>(
             context: context,
             builder: (context) => AlertDialog(
-                  title: const Text('临时配对码，10 分钟内有效'),
-                  content: SelectableText(code),
+                  title: const Text('一次性邀请，10 分钟内有效'),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (invitation != null)
+                        QrImageView(data: invitation, size: 256,
+                            backgroundColor: Colors.white),
+                      SelectableText(code),
+                    ],
+                  ),
                   actions: [
                     TextButton(
                       onPressed: () async {
@@ -266,6 +328,12 @@ class _PersonalServerSettingsState extends State<_PersonalServerSettings> {
                 ]),
               ],
               if (_paired == false) ...[
+                if (isAndroid)
+                  TextButton.icon(
+                    onPressed: _busy ? null : _scanInvite,
+                    icon: const Icon(Icons.qr_code_scanner),
+                    label: const Text('扫描配对邀请'),
+                  ),
                 _field('Key（服务器 CA）', _ca),
                 _field('配对码', _code, obscure: true),
                 _field('设备名称', _alias),

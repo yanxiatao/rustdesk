@@ -40,11 +40,9 @@ class _PersonalWakeWaitState extends State<PersonalWakeWait> {
     try {
       final online = await widget.isOnline();
       if (!mounted || !_deadline.isActive) return;
-      if (online) {
+      if (online && ModalRoute.of(context)?.isCurrent == true) {
         _deadline.cancel();
-        if (ModalRoute.of(context)?.isCurrent == true) {
-          Navigator.of(context).pop(true);
-        }
+        Navigator.of(context).pop(true);
         return;
       }
       _retry = Timer(const Duration(seconds: 8), _poll);

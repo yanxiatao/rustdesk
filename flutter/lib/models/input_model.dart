@@ -343,6 +343,40 @@ class ToReleaseKeys {
 }
 
 class InputModel {
+  final personalTouchEpoch = ValueNotifier<int>(0);
+  final personalCursorPosition = ValueNotifier<Offset?>(null);
+
+  void cancelPersonalTouch() => personalTouchEpoch.value++;
+
+  void setPersonalCursorTracking(bool enabled) {
+    personalCursorPosition.value = null;
+    final ffi = parent.target;
+    if (ffi?.ffiModel.pi.platformAdditions['personal_cursor_tracking'] != true) {
+      return;
+    }
+    final generation = _mobileRelativeMouseGeneration;
+    final touchEpoch = personalTouchEpoch.value;
+    unawaited(_enqueueMobileRelativeMouse(() async {
+      if (ffi?.closed != false ||
+          (enabled && (!_canSendMobileRelativeMouse(generation) ||
+              touchEpoch != personalTouchEpoch.value))) return;
+      await bind.sessionSetFlutterOption(
+          sessionId: sessionId, k: 'personal-session-command',
+          v: jsonEncode({'op': 'cursor_tracking', 'enabled': enabled}));
+    }));
+  }
+
+  Future<void> releasePersonalTouchButton() {
+    _pendingMobileRelativeMove = null;
+    return _enqueueMobileRelativeMouse(() async {
+      if (_mobileRelativeMouseButtons.remove(MouseButtons.left) &&
+          parent.target?.closed == false) {
+        await _sendMobileRelativeMouse(
+            modify({'type': 'up', 'buttons': MouseButtons.left.value}));
+      }
+    });
+  }
+
   // Side mouse button support for Linux.
   // Flutter's Linux embedder drops X11 button 8/9 events, so we capture them
   // natively via GDK and forward through the platform channel.
@@ -517,6 +551,8 @@ class InputModel {
   /// Check if the connected server supports relative mouse mode.
   bool get isRelativeMouseModeSupported => _relativeMouse.isSupported;
   bool get isMobileRelativeMouseActive => isMobile && relativeMouseMode.value;
+  bool get supportsPersonalRelativeTouch =>
+      isMobile && defaultTargetPlatform == TargetPlatform.android && personalMode;
 
   InputModel(this.parent) {
     initSideButtonChannel();
@@ -1447,6 +1483,25 @@ class InputModel {
     await sendMouse('up', button);
   }
 
+  Future<void> tapPersonalRelativeMouse(MouseButtons button) {
+    _pendingMobileRelativeMove = null;
+    final generation = _mobileRelativeMouseGeneration;
+    final touchEpoch = personalTouchEpoch.value;
+    final down = modify({'type': 'down', 'buttons': button.value});
+    final up = modify({'type': 'up', 'buttons': button.value});
+    return _enqueueMobileRelativeMouse(() async {
+      if (!_canSendMobileRelativeMouse(generation) ||
+          touchEpoch != personalTouchEpoch.value ||
+          !_mobileRelativeMouseButtons.add(button)) return;
+      try {
+        await _sendMobileRelativeMouse(down);
+      } finally {
+        await _sendMobileRelativeMouse(up);
+        _mobileRelativeMouseButtons.remove(button);
+      }
+    });
+  }
+
   Future<void> tapDown(MouseButtons button) async {
     await sendMouse('down', button);
   }
@@ -1462,6 +1517,21 @@ class InputModel {
         sessionId: sessionId,
         msg: json
             .encode(modify({'id': id, 'type': 'wheel', 'y': y.toString()})));
+  }
+
+  Future<void> scrollPersonalRelativeMouse(int y) {
+    _pendingMobileRelativeMove = null;
+    final generation = _mobileRelativeMouseGeneration;
+    final touchEpoch = personalTouchEpoch.value;
+    final message = modify({'id': id, 'type': 'wheel', 'y': y.toString()});
+    return _enqueueMobileRelativeMouse(() async {
+      if (parent.target?.closed != false ||
+          !_canSendMobileRelativeMouse(generation) ||
+          touchEpoch != personalTouchEpoch.value) {
+        return;
+      }
+      await _sendMobileRelativeMouse(message);
+    });
   }
 
   /// Reset key modifiers to false, including [shift], [ctrl], [alt] and [command].
@@ -1655,6 +1725,7 @@ class InputModel {
   }
 
   bool setRelativeMouseMode(bool enabled) {
+    if (!enabled && isAndroid && personalMode) cancelPersonalTouch();
     return _relativeMouse.setRelativeMouseMode(enabled);
   }
 

@@ -34,6 +34,18 @@ workspace member. `base::config::keys` re-exports the handful of keys
   - Mobile: `flutter/lib/mobile/`
   - Shared: `flutter/lib/common/` and `flutter/lib/models/`
 
+## 本地构建产物保留
+
+* 本地只保留最近一轮已完成并核验的构建。同一轮构建包含多个平台时，按一套交付产物保留。新构建核验通过后，直接删除上一轮和更早的产物，不按日期留档或备份旧构建。
+* 将交付产物和校验文件集中存放在项目根目录的 `target/` 下。构建、打包、测试和检查结束后，清理本轮不再使用的中间文件、重复产物和临时目录，包括 `personal/target/`、`flutter/build/` 等默认输出位置中的旧产物。构建失败时，清理失败产物并保留最近一次成功交付。
+* 将需要复用的工具链、外部依赖、签名材料和部署配置存放在构建输出目录之外。清理前核对保留项和删除路径，确保相关路径位于本项目对应的构建输出目录内，避免删除仍在使用的文件。交付前检查磁盘上只剩最新一轮产物。
+
+## 个人版发行包体积
+
+* Windows x64 个人版体积构建在原有 release 参数上使用 `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` 和 `CARGO_PROFILE_RELEASE_LTO=thin`。核对最终 MSI 体积、内置文件、DLL 导出和升级标识。评估高刷串流性能时使用实际交付的 DLL。
+* Android 个人版按 ABI 出包，保留 Flutter 的图标字体裁剪。签名后检查 APK 的 ABI、原生库压缩方式、ELF 载入段的 16 KiB 对齐和签名证书。
+* OpenWrt 交付使用 `.tar.gz`。有 7-Zip 时，用 `7z a -tgzip -mx=9 -mfb=258 -mpass=15` 压缩 tar，再核对解压得到的 tar 与压缩前一致。
+
 ## Rust Rules
 
 * Avoid `unwrap()` / `expect()` in production code.

@@ -26,6 +26,8 @@ pub struct WakeTarget {
 pub struct Record {
     pub public_key: Secret,
     pub token_verifier: Secret,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_salt: Option<Secret>,
     pub alias: String,
     pub platform: String,
     pub roles: Roles,
@@ -174,6 +176,10 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 
 pub fn verifier(secret: &Secret) -> Secret {
     code_tag(secret, b"rd-personal/auth/v1")
+}
+
+pub fn enrollment_token(retry_key: &Secret, salt: &Secret) -> Secret {
+    code_tag(retry_key, salt)
 }
 
 fn code_tag(secret: &[u8], domain: &[u8]) -> Secret {

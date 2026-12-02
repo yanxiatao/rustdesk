@@ -279,6 +279,9 @@ jobs:
           cd $(dirname $(dirname $(which flutter)))
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+            if [[ "$RUSTDESK_PERSONAL_BUILD" == "1" ]]; then
+              git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.5_windows_icon_tree_shaking.diff"
+            fi
           fi
 
       - name: Patch RustDesk sources for Flutter 3.44 (arm64)
@@ -334,6 +337,13 @@ jobs:
         if: ${{ matrix.job.arch == 'aarch64' }}
         shell: bash
         run: echo "SODIUM_LIB_DIR=$VCPKG_ROOT/installed/${{ matrix.job.vcpkg-triplet }}/lib" >> "$GITHUB_ENV"
+
+      - name: Configure Windows personal x64 release profile
+        if: ${{ inputs.personal-client && matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          "CARGO_PROFILE_RELEASE_OPT_LEVEL=s" >> $env:GITHUB_ENV
+          "CARGO_PROFILE_RELEASE_LTO=thin" >> $env:GITHUB_ENV
 
       - name: Build rustdesk
         run: |

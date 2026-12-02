@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../common.dart';
 import '../../mobile/pages/personal_port_forward_page.dart';
+import '../../models/model.dart' show ConnType;
 import '../../models/personal_model.dart';
 import '../../models/platform_model.dart';
 import 'personal_device_fields.dart';
@@ -23,15 +24,19 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   bool? _paired;
   bool _admin = false;
   bool _canControl = false;
-  bool _busy = false;
+  bool _refreshing = false;
+  bool _waitingForWake = false;
+  final _actions = PersonalDeviceActions();
+  Future<void> _favoriteWrites = Future.value();
   String _localId = '';
   String _search = '';
   String _tag = '';
   bool _favoritesOnly = false;
   Set<String> _favorites = {};
   String? _error;
+  String? _loadError;
   Timer? _refresh;
-  List<Map<String, dynamic>> _devices = [];
+  List<Map<String, dynamic>>? _devices;
 
   @override
   void initState() {
@@ -49,22 +54,27 @@ class _PersonalDevicesState extends State<PersonalDevices> {
   }
 
   Future<void> _load() async {
-    if (_busy) return;
-    _busy = true;
+    if (!mounted || _refreshing) return;
+    setState(() => _refreshing = true);
     try {
       final status = await personalCommand({'op': 'status'});
       if (!mounted) return;
       setState(() {
         _paired = status['paired'] == true;
-        _error = null;
+        if (_paired != true) {
+          _devices = null;
+          _loadError = null;
+        }
       });
       if (_paired != true) return;
       final data = await personalRequest({'op': 'devices'});
       final devices =
           (data['reply']['devices'] as List).cast<Map<String, dynamic>>();
+      await _favoriteWrites;
       final favorites = await bind.mainGetFav();
       if (!mounted) return;
       setState(() {
+        _loadError = null;
         _devices = devices;
         _favorites = favorites.toSet();
         _admin = data['roles']['admin'] == true;
@@ -72,9 +82,13 @@ class _PersonalDevicesState extends State<PersonalDevices> {
         _localId = data['id'] as String;
       });
     } catch (error) {
-      if (mounted) setState(() => _error = personalErrorMessage(error));
+      final message = personalErrorMessage(error);
+      debugPrint('Personal device list load failed: $message');
+      if (mounted) {
+        setState(() => _loadError = message);
+      }
     } finally {
-      _busy = false;
+      if (mounted) setState(() => _refreshing = false);
     }
   }
 
@@ -84,9 +98,24 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       (device['roles'] as Map)['host'] == true;
 
   Future<void> _wakeAndConnect(Map<String, dynamic> device) async {
+    if (_waitingForWake) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('正在等待另一台设备上线')));
+      return;
+    }
+    _waitingForWake = true;
+    try {
+      await _runDevice(device['id'] as String, () => _waitForWake(device));
+    } finally {
+      _waitingForWake = false;
+    }
+  }
+
+  Future<void> _waitForWake(Map<String, dynamic> device) async {
     final id = device['id'] as String;
     final alias = device['alias'] as String;
     var ready = false;
+    Stopwatch? onlineAt;
     await _perform(() async {
       await personalRequest({'op': 'wake', 'id': id});
       if (!mounted) return;
@@ -97,37 +126,48 @@ class _PersonalDevicesState extends State<PersonalDevices> {
               name: alias.isEmpty ? id : alias,
               isOnline: () async {
                 final data = await personalRequest({'op': 'devices'});
-                return data['roles']['control'] == true &&
+                final online = data['roles']['control'] == true &&
                     (data['reply']['devices'] as List).any((entry) =>
                         entry['id'] == id &&
                         entry['roles']['host'] == true &&
                         entry['online'] == true);
+                if (online) onlineAt ??= Stopwatch()..start();
+                return online;
               },
             ),
           ) ==
           true;
     });
     if (ready && mounted && ModalRoute.of(context)?.isCurrent == true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('设备已上线，正在连接')));
+      debugPrint('Personal wake online-to-connect: ${onlineAt?.elapsedMilliseconds} ms');
       await connect(context, id);
     } else if (mounted) {
       await _load();
     }
   }
 
+  Future<void> _runDevice(String id, Future<void> Function() action) async {
+    if (!mounted || !_actions.begin(id)) return;
+    setState(() {});
+    try {
+      await _perform(action);
+    } finally {
+      _actions.finish(id);
+      if (mounted) setState(() {});
+    }
+  }
+
   Future<bool> _perform(Future<void> Function() action) async {
-    if (_busy || !mounted) return false;
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
+    if (!mounted) return false;
+    setState(() => _error = null);
     try {
       await action();
       return true;
     } catch (error) {
       if (mounted) setState(() => _error = personalErrorMessage(error));
       return false;
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -211,7 +251,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
     });
     if (!loaded || !mounted) return;
     final senders = <PersonalWakeSender>[
-      for (final device in _devices)
+      for (final device in _devices ?? const <Map<String, dynamic>>[])
         if (device['id'] != id &&
             device['platform'] == 'Windows' &&
             (device['roles'] as Map)['host'] == true)
@@ -259,16 +299,23 @@ class _PersonalDevicesState extends State<PersonalDevices> {
       ) ??
       false;
 
-  Future<void> _action(String action, Map<String, dynamic> device) async {
+  Future<void> _action(String action, Map<String, dynamic> device) =>
+      _runDevice(device['id'] as String, () => _performAction(action, device));
+
+  Future<void> _performAction(String action, Map<String, dynamic> device) async {
     final id = device['id'] as String;
     switch (action) {
       case 'favorite':
-        await _perform(() async {
+        final write = _favoriteWrites.then((_) async {
           final favorites = (await bind.mainGetFav()).toSet();
           if (!favorites.remove(id)) favorites.add(id);
           await bind.mainStoreFav(favs: favorites.toList());
           if (mounted) setState(() => _favorites = favorites);
         });
+        _favoriteWrites = write.then<void>((_) {}, onError: (Object error) {
+          debugPrint('Personal favorite write failed: $error');
+        });
+        await write;
       case 'edit':
         await _edit(device);
       case 'revoke':
@@ -324,34 +371,49 @@ class _PersonalDevicesState extends State<PersonalDevices> {
           }
         });
       default:
+        if (!mounted || !_canConnect(device)) return;
+        if (action == 'high-refresh' &&
+            isDesktop &&
+            bind.peerGetSessionsCount(
+                id: id, connType: ConnType.defaultConn.index) > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('请关闭该设备的桌面会话，再使用高刷连接'),
+          ));
+          return;
+        }
         await connect(context, id,
             isFileTransfer: action == 'files',
             isTerminal: action == 'terminal',
             isTcpTunneling: action == 'tunnel',
-            loginMethod: action == 'extension' ? 'personal-extension' : '');
+            loginMethod: switch (action) {
+              'extension' => 'personal-extension',
+              'high-refresh' => 'personal-high-refresh',
+              _ => '',
+            });
     }
   }
 
   @override
   Widget build(BuildContext context) {
     if (_paired != true) {
-      if (_paired == null && _error == null) return const SizedBox.shrink();
+      if (_paired == null && _loadError == null) return const SizedBox.shrink();
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: SelectableText(_error ?? '请在设置的「ID/中继服务器」配置本机。'),
+          child: SelectableText(_loadError ?? '请在设置的「ID/中继服务器」配置本机。'),
         ),
       );
     }
     final picker = widget.switchFrom != null;
+    final snapshot = _devices ?? const <Map<String, dynamic>>[];
     final candidates = picker
-        ? _devices
+        ? snapshot
             .where((device) =>
                 _canConnect(device) &&
                 device['id'] != widget.switchFrom &&
                 device['online'] == true)
             .toList()
-        : _devices;
+        : snapshot;
     final tags = candidates
         .expand((device) => (device['tags'] as List).cast<String>())
         .toSet()
@@ -390,7 +452,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                 tooltip: _favoritesOnly ? '查看全部设备' : '只看收藏设备',
               ),
               IconButton(
-                  onPressed: _busy ? null : _load,
+                  onPressed: _refreshing ? null : _load,
                   icon: const Icon(Icons.refresh),
                   tooltip: '刷新'),
               if (!picker && isWindows)
@@ -426,8 +488,13 @@ class _PersonalDevicesState extends State<PersonalDevices> {
               onChanged: (value) => setState(() => _tag = value ?? ''),
             ),
           if (_error != null) SelectableText(_error!),
-          if (_busy) const LinearProgressIndicator(),
-          if ((_favoritesOnly || picker) && devices.isEmpty && !_busy)
+          if (_refreshing) const LinearProgressIndicator(),
+          if (_loadError != null)
+            if (_devices == null)
+              SelectableText(_loadError!)
+            else
+              const Text('设备状态可能已过期，正在等待下次刷新'),
+          if ((_favoritesOnly || picker) && devices.isEmpty && !_refreshing)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text(_favoritesOnly
@@ -444,6 +511,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                 final online = device['online'] == true;
                 final lastSeen = device['last_seen'] as int?;
                 final local = id == _localId;
+                final busy = _actions.isActive(id);
                 final favorite = _favorites.contains(id);
                 final canConnect = _canConnect(device);
                 final canWake =
@@ -474,7 +542,9 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                         child: Icon(Icons.star, size: 16, semanticLabel: '已收藏'),
                       ),
                   ]),
-                  subtitle: Text(
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [Text(
                     [
                       '$id · $label${local ? ' · 本机' : ''}${canWake ? ' · 点按唤醒并连接' : ''}',
                       if (!picker && details.isNotEmpty) details,
@@ -482,7 +552,20 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  onTap: !canConnect
+                    if (!picker && favorite && online && canConnect)
+                      Wrap(spacing: 8, children: [
+                        for (final (action, label) in [
+                          ('desktop', '打开桌面'),
+                          ('files', '传文件'),
+                          ('high-refresh', '高刷连接'),
+                        ])
+                          TextButton(
+                            onPressed: busy ? null : () => _action(action, device),
+                            child: Text(label),
+                          ),
+                      ]),
+                  ]),
+                  onTap: busy || !canConnect
                       ? null
                       : online
                           ? () {
@@ -496,7 +579,7 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                               ? () => _wakeAndConnect(device)
                               : null,
                   trailing: picker ? null : PopupMenuButton<String>(
-                    enabled: !_busy,
+                    enabled: !busy,
                     onSelected: (value) => _action(value, device),
                     itemBuilder: (_) => [
                       if (!local)
@@ -507,6 +590,8 @@ class _PersonalDevicesState extends State<PersonalDevices> {
                         const PopupMenuItem(
                             value: 'bitrate', child: Text('画质设置')),
                       if (canConnect && online) ...[
+                        const PopupMenuItem(
+                            value: 'high-refresh', child: Text('高刷连接')),
                         const PopupMenuItem(
                             value: 'files', child: Text('文件传输')),
                         if (device['platform'] == 'Windows')

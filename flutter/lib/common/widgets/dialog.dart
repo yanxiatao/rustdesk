@@ -1840,14 +1840,14 @@ void showConfirmSwitchSidesDialog(
 
 Future<void> personalSessionQualityDialog(BuildContext context, FFI ffi) async {
   final sessionId = ffi.sessionId;
-  await bind.sessionSetImageQuality(
-      sessionId: sessionId, value: kRemoteImageQualityCustom);
   final quality = await bind.sessionGetCustomImageQuality(sessionId: sessionId);
   final fps = await bind.sessionGetOption(
       sessionId: sessionId, arg: 'custom-fps');
   const bitrateKey = 'personal-bitrate-mbps';
   final bitrate = await bind.sessionGetPeerOption(
       sessionId: sessionId, name: bitrateKey);
+  final dataSaver = await bind.sessionGetPeerOption(
+      sessionId: sessionId, name: personalDataSaverOption);
   if (!context.mounted || ffi.closed || ffi.sessionId != sessionId) return;
   final settings = await showPersonalVideoSettings(
     context,
@@ -1861,9 +1861,12 @@ Future<void> personalSessionQualityDialog(BuildContext context, FFI ffi) async {
       final int cap when cap >= 5 => cap.clamp(5, personalMaxVideoFps),
       _ => personalLegacyVideoFps,
     },
-    supportsDataSaver: false,
+    dataSaver: dataSaver,
+    automaticDataSaver: isAndroid,
   );
   if (settings == null || ffi.closed || ffi.sessionId != sessionId) return;
+  await bind.sessionSetImageQuality(
+      sessionId: sessionId, value: kRemoteImageQualityCustom);
   await bind.sessionSetCustomImageQuality(
       sessionId: sessionId, value: settings.quality!);
   if (settings.changedFps case final fps?) {
@@ -1871,6 +1874,8 @@ Future<void> personalSessionQualityDialog(BuildContext context, FFI ffi) async {
   }
   await bind.sessionPeerOption(
       sessionId: sessionId, name: bitrateKey, value: settings.bitrate);
+  await bind.sessionPeerOption(
+      sessionId: sessionId, name: personalDataSaverOption, value: settings.dataSaver);
 }
 
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {

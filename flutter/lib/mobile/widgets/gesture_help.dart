@@ -259,8 +259,7 @@ class _GestureHelpState extends State<GestureHelp> {
                     ],
                   ),
                 ),
-                Container(
-                    child: Wrap(
+                _withRelativeMouseHelp(width, space, Wrap(
                   spacing: space,
                   runSpacing: 2 * space,
                   children: _touchMode
@@ -331,6 +330,29 @@ class _GestureHelpState extends State<GestureHelp> {
                 )),
               ],
             )));
+  }
+
+  Widget _withRelativeMouseHelp(double width, double space, Widget standardHelp) {
+    final input = widget.inputModel;
+    if (_touchMode || input == null || !input.supportsPersonalRelativeTouch) {
+      return standardHelp;
+    }
+    return Obx(() => input.isMobileRelativeMouseActive
+        ? Wrap(spacing: space, runSpacing: 2 * space, children: [
+            GestureInfo(width, GestureIcons.iconMobileTouch,
+                translate('One-Finger Tap'), translate('Left Mouse')),
+            GestureInfo(width, GestureIcons.iconGestureFTap_,
+                translate('Two-Finger Tap'), translate('Right Mouse')),
+            GestureInfo(width, GestureIcons.iconGestureFSwipeRight,
+                translate('One-Finger Move'), '移动指针'),
+            GestureInfo(width, GestureIcons.iconGesturePressHold,
+                '单指长按后移动', translate('Mouse Drag')),
+            GestureInfo(width, GestureIcons.iconGestureFDragUpDown_,
+                '双指上下滑动', translate('Mouse Wheel')),
+            GestureInfo(width, GestureIcons.iconGesturePinch,
+                translate('Pinch to Zoom'), translate('Canvas Zoom')),
+          ])
+        : standardHelp);
   }
 }
 

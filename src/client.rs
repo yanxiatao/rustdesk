@@ -413,24 +413,7 @@ impl Client {
         interface.update_direct(None);
         interface.update_received(false);
         #[cfg(feature = "personal")]
-        {
-            let kind = match conn_type {
-                ConnType::DEFAULT_CONN if interface.get_lch().read().unwrap().get_login_method() == "personal-extension" =>
-                    rustdesk_personal_protocol::SessionKind::ExtendedDisplay,
-                ConnType::DEFAULT_CONN => rustdesk_personal_protocol::SessionKind::Desktop,
-                ConnType::FILE_TRANSFER => rustdesk_personal_protocol::SessionKind::Files,
-                ConnType::TERMINAL => rustdesk_personal_protocol::SessionKind::Terminal,
-                ConnType::PORT_FORWARD | ConnType::RDP => rustdesk_personal_protocol::SessionKind::Tunnel,
-                _ => bail!("Connection type is unavailable in personal mode"),
-            };
-            if config::is_incoming_only() {
-                bail!("Incoming only mode");
-            }
-            let (stream, direct, public_key, lease) = crate::personal::dial(peer, kind, interface.is_policy_relay()).await?;
-            let transport = ConnectionTransport { kcp: None, _personal: Some(lease) };
-            let label = if direct { "WebRTC" } else { "Personal relay" };
-            return Ok(((stream, direct, Some(public_key), transport, label), (0, String::new())));
-        }
+        return Self::start_personal(peer, conn_type, interface, |_| {}).await;
         #[cfg(not(feature = "personal"))]
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
             Err(err) => {
@@ -456,6 +439,42 @@ impl Client {
                 Ok(((stream, direct, key, kcp.into(), label), x.1))
             }
         }
+    }
+
+    #[cfg(feature = "personal")]
+    async fn start_personal(
+        peer: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        stage: impl Fn(&'static str),
+    ) -> ResultType<(
+        (
+            Stream,
+            bool,
+            Option<Vec<u8>>,
+            ConnectionTransport,
+            &'static str,
+        ),
+        (i32, String),
+    )> {
+        interface.update_direct(None);
+        interface.update_received(false);
+        let kind = match conn_type {
+            ConnType::DEFAULT_CONN if interface.get_lch().read().unwrap().get_login_method() == "personal-extension" =>
+                rustdesk_personal_protocol::SessionKind::ExtendedDisplay,
+            ConnType::DEFAULT_CONN => rustdesk_personal_protocol::SessionKind::Desktop,
+            ConnType::FILE_TRANSFER => rustdesk_personal_protocol::SessionKind::Files,
+            ConnType::TERMINAL => rustdesk_personal_protocol::SessionKind::Terminal,
+            ConnType::PORT_FORWARD | ConnType::RDP => rustdesk_personal_protocol::SessionKind::Tunnel,
+            _ => bail!("Connection type is unavailable in personal mode"),
+        };
+        if config::is_incoming_only() {
+            bail!("Incoming only mode");
+        }
+        let (stream, direct, public_key, lease) = crate::personal::dial(peer, kind, interface.is_policy_relay(), stage).await?;
+        let transport = ConnectionTransport { kcp: None, _personal: Some(lease) };
+        let label = if direct { "WebRTC" } else { "Personal relay" };
+        Ok(((stream, direct, Some(public_key), transport, label), (0, String::new())))
     }
 
     /// Start a new connection.
@@ -2965,6 +2984,8 @@ pub struct LoginConfigHandler {
     pub save_ab_password_to_recent: bool, // true: connected with ab password
     pub other_server: Option<(String, String, String)>,
     pub custom_fps: Arc<Mutex<Option<usize>>>,
+    #[cfg(feature = "personal")]
+    requested_fps: Mutex<Option<usize>>,
     #[cfg(all(target_os = "android", feature = "personal"))]
     pub(crate) personal_stream_settings: Option<crate::personal::stream_policy::StreamSettings>,
     pub adapter_luid: Option<i64>,
@@ -3495,8 +3516,9 @@ impl LoginConfigHandler {
                     settings.write_option(&mut msg);
                 }
             }
-            let manual_fps = self.personal_profile_fps()
-                .map(|fps| fps.min(crate::personal::LEGACY_VIDEO_FPS));
+            let requested = self.personal_profile_fps();
+            *self.requested_fps.lock().unwrap() = requested.map(|fps| fps as usize);
+            let manual_fps = requested.map(|fps| fps.min(crate::personal::LEGACY_VIDEO_FPS));
             msg.custom_fps = manual_fps.unwrap_or(30);
             *self.custom_fps.lock().unwrap() = manual_fps.map(|fps| fps as usize);
         }
@@ -3745,7 +3767,19 @@ impl LoginConfigHandler {
 
     #[cfg(feature = "personal")]
     pub fn personal_profile_fps(&self) -> Option<i32> {
-        Self::configured_personal_fps(&self.config)
+        let configured = Self::configured_personal_fps(&self.config);
+        if self.login_method == login_method::LoginMethod::HighRefresh {
+            const HIGH_REFRESH_FPS: i32 = 120;
+            return Some(configured.unwrap_or(HIGH_REFRESH_FPS).max(HIGH_REFRESH_FPS));
+        }
+        configured
+    }
+
+    #[cfg(feature = "personal")]
+    fn personal_status_fps(&self) -> (usize, usize) {
+        let negotiated = self.custom_fps.lock().unwrap().unwrap_or(30);
+        let requested = self.requested_fps.lock().unwrap().unwrap_or(negotiated);
+        (requested, negotiated)
     }
 
     #[cfg(feature = "personal")]
@@ -3767,7 +3801,10 @@ impl LoginConfigHandler {
     /// * `save_config` - Save the config.
     pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
         #[cfg(feature = "personal")]
-        let requested_fps = fps;
+        let requested_fps = {
+            *self.requested_fps.lock().unwrap() = Some(fps as usize);
+            fps
+        };
         #[cfg(feature = "personal")]
         let fps = fps.min(self.personal_peer_max_fps());
         let mut misc = Misc::new();
@@ -3778,6 +3815,10 @@ impl LoginConfigHandler {
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         if save_config {
+            #[cfg(feature = "personal")]
+            if self.login_method == login_method::LoginMethod::HighRefresh {
+                self.login_method = login_method::LoginMethod::Automatic;
+            }
             let mut config = self.load_config();
             #[cfg(feature = "personal")]
             let fps = requested_fps;
@@ -3797,7 +3838,7 @@ impl LoginConfigHandler {
         }
         #[cfg(feature = "personal")]
         if k == keys::OPTION_CUSTOM_FPS {
-            return Self::effective_personal_fps(&self.config);
+            return self.personal_profile_fps().unwrap_or(30).to_string();
         }
         if let Some(v) = self.config.options.get(k) {
             v.clone()
@@ -4179,6 +4220,7 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
 pub fn start_video_thread<F, T>(
     session: Session<T>,
+    #[cfg(feature = "personal")] round: u32,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
@@ -4211,12 +4253,16 @@ pub fn start_video_thread<F, T>(
         #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec"))]
         let mut renderer: Option<android_video::Renderer> = None;
         #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]
-        let mut surface_pipeline = android_surface::Pipeline::new(rendered_frames, fps.clone());
+        let mut surface_pipeline = android_surface::Pipeline::new(rendered_frames, fps.clone(), round);
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
         loop {
             if let Ok(data) = video_receiver.recv() {
+                #[cfg(feature = "personal")]
+                if session.connection_round_state.lock().unwrap().is_round_gt(round) {
+                    break;
+                }
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
                         #[cfg(all(target_os = "android", feature = "personal", feature = "hwcodec", feature = "flutter"))]

@@ -12,6 +12,10 @@ import '../../models/platform_model.dart';
 import '../widgets/dialog.dart';
 
 class ScanPage extends StatefulWidget {
+  const ScanPage({super.key, this.returnPersonalInvitation = false});
+
+  final bool returnPersonalInvitation;
+
   @override
   State<ScanPage> createState() => _ScanPageState();
 }
@@ -20,6 +24,21 @@ class _ScanPageState extends State<ScanPage> {
   QRViewController? controller;
   final GlobalKey qrKey = GlobalKey(debugLabel: 'QR');
   StreamSubscription? scanSubscription;
+  bool _returnedInvitation = false;
+
+  void _returnPersonalInvitation(String text) {
+    if (_returnedInvitation ||
+        !mounted ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    if (!text.startsWith('rustdesk-personal-invite:')) {
+      showToast('请扫描个人版配对邀请');
+      return;
+    }
+    _returnedInvitation = true;
+    Navigator.pop(context, text);
+  }
 
   @override
   void reassemble() {
@@ -71,7 +90,11 @@ class _ScanPageState extends State<ScanPage> {
     });
     scanSubscription = controller.scannedDataStream.listen((scanData) {
       if (scanData.code != null) {
-        showServerSettingFromQr(scanData.code!);
+        if (widget.returnPersonalInvitation) {
+          _returnPersonalInvitation(scanData.code!);
+        } else {
+          showServerSettingFromQr(scanData.code!);
+        }
       }
     });
   }
@@ -97,7 +120,9 @@ class _ScanPageState extends State<ScanPage> {
 
         var reader = QRCodeReader();
         var result = reader.decode(bitmap);
-        if (result.text.startsWith(bind.mainUriPrefixSync())) {
+        if (widget.returnPersonalInvitation) {
+          _returnPersonalInvitation(result.text);
+        } else if (result.text.startsWith(bind.mainUriPrefixSync())) {
           handleUriLink(uriString: result.text);
         } else {
           showServerSettingFromQr(result.text);

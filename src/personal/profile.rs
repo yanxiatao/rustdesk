@@ -1,5 +1,11 @@
 use super::{protocol, Access, Profile, Reply};
-use hbb_common::{anyhow::Context, config::Config, log, ResultType};
+use hbb_common::{
+    anyhow::Context,
+    config::{load_path, Config, Config2},
+    log,
+    sodiumoxide::crypto::{auth::hmacsha256, hash::sha256, sign},
+    ResultType,
+};
 
 const OPTION: &str = "personal-server-profile";
 
@@ -41,10 +47,16 @@ pub async fn enroll(input: Enrollment) -> ResultType<()> {
         );
         protocol::EnrollmentCode::Fixed(raw_code.to_owned())
     };
-    let public_key = Config::get_key_pair()
-        .1
+    let (secret_key, public_key) = Config::get_key_pair();
+    let public_key = public_key
         .try_into()
         .map_err(|_| hbb_common::anyhow::anyhow!("Invalid device public key"))?;
+    let secret_key = sign::SecretKey::from_slice(&secret_key).context("Invalid device signing key")?;
+    // Recovering the enrollment after a restart requires the same local identity.
+    if load_path::<Config>(Config::file()).is_empty() {
+        log::warn!("Personal enrollment requires a saved local device identity");
+        hbb_common::bail!("本机设备身份尚未保存，稍后重试配对");
+    }
     let ca_der = crate::decode64(input.ca_der.trim())?;
     let control_port = input.control_port.unwrap_or(protocol::CONTROL_PORT);
     let relay_port = input.relay_port.unwrap_or(protocol::RELAY_PORT);
@@ -54,16 +66,27 @@ pub async fn enroll(input: Enrollment) -> ResultType<()> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
+    let transcript = serde_json::to_vec(&(
+        "rd-personal/enrollment-retry/v1",
+        &host,
+        control_port,
+        &ca_der,
+        &id,
+        &code,
+    ))?;
+    let key = hmacsha256::Key(sha256::hash(secret_key.as_ref()).0);
+    let retry_key = hmacsha256::authenticate(&transcript, &key).0;
     let (_, reply) = protocol::network::open_control(
         &host,
         control_port,
         ca_der.clone(),
-        Access::Enroll {
+        Access::EnrollRecoverable {
             id: id.clone(),
             code,
             public_key,
             alias: input.alias,
             platform: platform.to_owned(),
+            retry_key,
         },
     )
     .await?;
@@ -139,7 +162,18 @@ async fn save(value: String) -> ResultType<()> {
             }
             crate::ipc::set_options(options)?;
         }
-        Config::set_option(OPTION.to_owned(), value);
+        Config::set_option(OPTION.to_owned(), value.clone());
+        if !value.is_empty() {
+            let mut stored = load_path::<Config2>(Config2::file());
+            if stored.options.get(OPTION) != Some(&value) {
+                log::warn!("Could not read back the saved personal pairing credential");
+                Config::set_option(
+                    OPTION.to_owned(),
+                    stored.options.remove(OPTION).unwrap_or_default(),
+                );
+                hbb_common::bail!("无法将个人版配对凭据保存到本机");
+            }
+        }
         Ok(())
     })
     .await?

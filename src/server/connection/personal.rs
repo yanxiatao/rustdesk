@@ -50,6 +50,22 @@ impl Connection {
         }
     }
 
+    pub(super) fn set_personal_cursor_tracking(&self, enabled: bool) {
+        if self.personal_grant.is_none()
+            || !self.is_authed_remote_conn()
+            || self.lr.my_platform != "Android"
+        {
+            return;
+        }
+        if let Some(server) = self.server.upgrade() {
+            server.write().unwrap().subscribe(
+                NAME_PERSONAL_CURSOR_TRACKING,
+                self.inner.clone(),
+                enabled && self.peer_keyboard_enabled(),
+            );
+        }
+    }
+
     async fn apply_personal_session(&mut self, command: Command) -> ResultType<()> {
         if self.personal_grant.is_none() || !self.is_remote() || !self.peer_keyboard_enabled() {
             self.personal_gamepads.take();
@@ -173,6 +189,12 @@ impl Connection {
                 self.clear_personal_display_probe();
             }
             Command::Microphone { .. } => bail!("虚拟麦克风指令进入了错误的处理路径"),
+            Command::CursorTracking { enabled } => {
+                if self.lr.my_platform != "Android" {
+                    bail!("此主控端不支持拖拽指针追踪");
+                }
+                self.set_personal_cursor_tracking(enabled);
+            }
         }
         self.update_auto_disconnect_timer();
         Ok(())

@@ -86,6 +86,9 @@ def personalBuild = System.getenv("RUSTDESK_PERSONAL_BUILD") == "1"
 android {
     namespace "com.carriez.flutter_hbb"
     compileSdkVersion 36
+    if (personalBuild) {
+        ndkVersion "28.2.13676358"
+    }
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
 
@@ -136,6 +139,15 @@ android {
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig signingConfigs.release
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules'
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        if (personalBuild) {
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+            variant.packaging.resources.excludes.add("google/protobuf/*.proto")
         }
     }
 }

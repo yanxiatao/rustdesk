@@ -110,15 +110,16 @@ impl Hub {
     }
 
     pub fn enroll(&mut self, request: Access) -> Result<Reply> {
-        let Access::Enroll {
-            code,
-            id,
-            public_key,
-            alias,
-            platform,
-        } = request
-        else {
-            return Err(Rejection::Invalid);
+        let (code, id, public_key, alias, platform, retry_key) = match request {
+            Access::Enroll {
+                code, id, public_key, alias, platform,
+            } => (code, id, public_key, alias, platform, None),
+            Access::EnrollRecoverable {
+                code, id, public_key, alias, platform, retry_key,
+            } if retry_key != [0; 32] => {
+                (code, id, public_key, alias, platform, Some(retry_key))
+            }
+            _ => return Err(Rejection::Invalid),
         };
         if !store::valid_id(&id)
             || public_key == [0; 32]
@@ -126,6 +127,21 @@ impl Hub {
             || !matches!(platform.as_str(), "Windows" | "Android")
         {
             return Err(Rejection::Invalid);
+        }
+        if let (Some(retry_key), Some(device)) = (&retry_key, self.store.data.devices.get(&id)) {
+            if let Some(salt) = device
+                .enrollment_salt
+                .as_ref()
+                .filter(|_| device.public_key == public_key)
+            {
+                let token = store::enrollment_token(retry_key, salt);
+                if store::verify(&token, &device.token_verifier) {
+                    return Ok(Reply::Enrolled {
+                        token,
+                        roles: device.roles,
+                    });
+                }
+            }
         }
         if let EnrollmentCode::Fixed(code) = &code {
             if !valid_fixed_code(code) {
@@ -169,12 +185,17 @@ impl Hub {
         if next.devices.len() >= MAX_DEVICES {
             return Err(Rejection::Busy);
         }
-        let token = store::random().map_err(internal)?;
+        let fresh = store::random().map_err(internal)?;
+        let (token, enrollment_salt) = match retry_key {
+            Some(key) => (store::enrollment_token(&key, &fresh), Some(fresh)),
+            None => (fresh, None),
+        };
         next.devices.insert(
             id.clone(),
             Record {
                 public_key,
                 token_verifier: store::verifier(&token),
+                enrollment_salt,
                 alias,
                 platform,
                 roles,

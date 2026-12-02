@@ -278,7 +278,10 @@ async fn control(
         .await?;
         return Ok(());
     }
-    if matches!(&hello.request, Access::Enroll { .. }) {
+    if matches!(
+        &hello.request,
+        Access::Enroll { .. } | Access::EnrollRecoverable { .. }
+    ) {
         let outcome =
             tokio::task::spawn_blocking(move || hub.blocking_lock().enroll(hello.request)).await?;
         send(

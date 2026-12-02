@@ -22,6 +22,7 @@ struct Bridge {
     queue: JMethodID,
 }
 struct Stats {
+    round: u32,
     peer: String,
     bridge: Weak<Bridge>,
     display: usize,
@@ -38,7 +39,7 @@ struct Stats {
 impl Stats {
     fn texture_event(&self) -> serde_json::Value {
         let (texture, width, height, _) = self.output;
-        serde_json::json!({"type":"video_texture", "display":self.display, "texture":texture, "width":width, "height":height})
+        serde_json::json!({"type":"video_texture", "display":self.display, "texture":texture, "width":width, "height":height, "round":self.round})
     }
 }
 
@@ -54,12 +55,19 @@ pub(crate) fn replay_textures(
     session_id: &crate::flutter_ffi::SessionID,
 ) {
     let peer = session.get_id();
+    let round = session.connection_round_state.lock().unwrap().current_round();
+    session.push_event_to(
+        "personal_connection_stage",
+        &[("round", round.to_string()), ("stage", "attached".to_owned())],
+        &[session_id],
+    );
     let bridge = BRIDGE.read().unwrap();
     let Some(current) = bridge.as_ref() else {
         return;
     };
     for stats in STATS.lock().unwrap().values() {
-        if stats.peer == peer
+        if stats.round == round
+            && stats.peer == peer
             && stats.output.0 >= 0
             && stats.bridge.as_ptr() == Arc::as_ptr(current)
         {
@@ -75,6 +83,7 @@ pub(crate) fn replay_textures(
 #[cfg(feature = "hwcodec")]
 pub(super) struct Pipeline {
     decoder: Option<SurfaceDecoder>,
+    round: u32,
     configuration: Option<(scrap::CodecFormat, Option<(i32, i32)>)>,
     count: Arc<RwLock<usize>>,
     capacity: Arc<RwLock<Option<usize>>>,
@@ -82,9 +91,10 @@ pub(super) struct Pipeline {
 
 #[cfg(feature = "hwcodec")]
 impl Pipeline {
-    pub(super) fn new(count: Arc<RwLock<usize>>, capacity: Arc<RwLock<Option<usize>>>) -> Self {
+    pub(super) fn new(count: Arc<RwLock<usize>>, capacity: Arc<RwLock<Option<usize>>>, round: u32) -> Self {
         Self {
             decoder: None,
+            round,
             configuration: None,
             count,
             capacity,
@@ -147,6 +157,7 @@ impl Pipeline {
             if let (Some(mime), Some((width, height))) = (mime, dimensions) {
                 self.decoder = SurfaceDecoder::open(
                     &session.get_id(),
+                    self.round,
                     display,
                     mime,
                     width,
@@ -265,6 +276,7 @@ pub extern "system" fn Java_ffi_FFI_setPersonalVideo(
 
 pub(super) struct SurfaceDecoder {
     token: i64,
+    round: u32,
     bridge: Arc<Bridge>,
     peer: String,
     display: usize,
@@ -274,6 +286,7 @@ impl SurfaceDecoder {
     #[cfg(feature = "hwcodec")]
     pub(super) fn open(
         peer: &str,
+        round: u32,
         display: usize,
         mime: &str,
         width: i32,
@@ -292,6 +305,7 @@ impl SurfaceDecoder {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let decoder = Self {
             token,
+            round,
             bridge,
             peer: peer.to_owned(),
             display,
@@ -299,6 +313,7 @@ impl SurfaceDecoder {
         STATS.lock().unwrap().insert(
             token,
             Stats {
+                round,
                 peer: peer.to_owned(),
                 bridge: Arc::downgrade(&decoder.bridge),
                 display,
@@ -398,7 +413,7 @@ impl Drop for SurfaceDecoder {
         }
         crate::personal::session::deliver(
             &self.peer,
-            &serde_json::json!({"type":"video_texture", "display":self.display, "texture":-1})
+            &serde_json::json!({"type":"video_texture", "display":self.display, "texture":-1, "round":self.round})
                 .to_string(),
         );
     }

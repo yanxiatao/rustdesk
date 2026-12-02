@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/personal_touch.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -89,7 +91,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
 ///   DoubleFiner -> right click
 ///   HoldDrag -> left drag
 class _RawTouchGestureDetectorRegionState
-    extends State<RawTouchGestureDetectorRegion> {
+    extends State<RawTouchGestureDetectorRegion> with WidgetsBindingObserver {
   Offset _cacheLongPressPosition = Offset(0, 0);
   // Timestamp of the last long press event.
   int _cacheLongPressPositionTs = 0;
@@ -107,6 +109,193 @@ class _RawTouchGestureDetectorRegionState
   bool _touchModePanStarted = false;
   bool _relativeHoldDragStarted = false;
   Offset? _relativePanOrigin;
+  static const _personalTapSlop = 6.0;
+  final _touchPoints = <int, Offset>{};
+  final _personalDragging = ValueNotifier(false);
+  Duration _touchStarted = Duration.zero;
+  Offset _touchOrigin = Offset.zero;
+  PersonalTwoFingerMotion? _twoFingerMotion;
+  bool _touchMoved = false;
+  bool _touchSuppressed = false;
+  Offset _twoFingerCenter = Offset.zero;
+  double _twoFingerSpan = 0;
+  double _wheelRemainder = 0;
+
+  bool get _personalPrecision =>
+      _useRelativePan && inputModel.supportsPersonalRelativeTouch;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    inputModel.personalTouchEpoch.addListener(_cancelPersonalTouch);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _cancelPersonalTouch();
+  }
+
+  void _cancelPersonalTouch() {
+    _touchPoints.clear();
+    _twoFingerMotion = null;
+    _touchSuppressed = false;
+    _releasePersonalDrag();
+  }
+
+  void _releasePersonalDrag() {
+    if (!_personalDragging.value) return;
+    _personalDragging.value = false;
+    unawaited(inputModel.releasePersonalTouchButton());
+    inputModel.setPersonalCursorTracking(false);
+  }
+
+  void _personalPointerDown(PointerDownEvent event) {
+    if (!kTouchBasedDeviceKinds.contains(event.kind) ||
+        !inputModel.keyboardPerm ||
+        ffiModel.viewOnly ||
+        ffi.cursorModel
+            .shouldBlock(event.localPosition.dx, event.localPosition.dy)) {
+      return;
+    }
+    if (_touchPoints.isEmpty) {
+      _touchOrigin = event.localPosition;
+      _touchStarted = event.timeStamp;
+      _touchMoved = false;
+    }
+    _touchPoints[event.pointer] = event.localPosition;
+    if (_touchPoints.length == 2) {
+      _releasePersonalDrag();
+      final positions = _touchPoints.values.toList();
+      _twoFingerCenter = (positions.first + positions.last) / 2;
+      _twoFingerSpan = (positions.first - positions.last).distance;
+      _wheelRemainder = 0;
+      _twoFingerMotion = PersonalTwoFingerMotion(_twoFingerCenter, _twoFingerSpan);
+    } else if (_touchPoints.length > 2) {
+      _touchSuppressed = true;
+    }
+  }
+
+  void _personalPointerMove(PointerMoveEvent event) {
+    if (!_touchPoints.containsKey(event.pointer) || _touchSuppressed) return;
+    _touchPoints[event.pointer] = event.localPosition;
+    final motion = _twoFingerMotion;
+    if (motion != null) {
+      if (_touchPoints.length != 2) return;
+      final positions = _touchPoints.values.toList();
+      final center = (positions.first + positions.last) / 2;
+      final span = (positions.first - positions.last).distance;
+      if ((center - motion.origin).distance >= _personalTapSlop ||
+          (span - motion.span).abs() >= 2 * _personalTapSlop) {
+        _touchMoved = true;
+      }
+      motion.move(event.pointer, center, span);
+      _applyTwoFingerMotion(motion.mode, center, span);
+      return;
+    }
+    var delta = event.localDelta;
+    if (!_touchMoved) {
+      delta = event.localPosition - _touchOrigin;
+      if (delta.distance < _personalTapSlop) return;
+      _touchMoved = true;
+      if (event.timeStamp - _touchStarted >= const Duration(milliseconds: 450)) {
+        _personalDragging.value = true;
+        inputModel.setPersonalCursorTracking(true);
+        unawaited(HapticFeedback.selectionClick());
+        unawaited(inputModel.tapDown(MouseButtons.left));
+      }
+    }
+    unawaited(_sendRelativePan(delta));
+  }
+
+  void _applyTwoFingerMotion(
+      PersonalTwoFingerMode mode, Offset center, double span) {
+    if (mode == PersonalTwoFingerMode.pinch) {
+      if (!canvasLocked && _twoFingerSpan > 1 && span > 1) {
+        ffi.canvasModel.updateScale(span / _twoFingerSpan, center);
+      }
+      _twoFingerSpan = span;
+    } else if (mode == PersonalTwoFingerMode.scroll) {
+      _wheelRemainder += (center.dy - _twoFingerCenter.dy) / 16;
+      final steps = _wheelRemainder.truncate();
+      if (steps != 0) {
+        _wheelRemainder -= steps;
+        unawaited(inputModel.scrollPersonalRelativeMouse(steps));
+      }
+      _twoFingerCenter = center;
+    }
+  }
+
+  void _personalPointerUp(PointerUpEvent event) {
+    final position = _touchPoints.remove(event.pointer);
+    if (position == null) return;
+    final motion = _twoFingerMotion;
+    if (_touchPoints.isNotEmpty) {
+      if (!_touchSuppressed &&
+          _touchPoints.length == 1 &&
+          motion != null &&
+          motion.mode == PersonalTwoFingerMode.undecided) {
+        final remaining = _touchPoints.values.single;
+        motion.finish();
+        _applyTwoFingerMotion(motion.mode, (position + remaining) / 2,
+            (position - remaining).distance);
+      }
+      return;
+    }
+    final held = event.timeStamp - _touchStarted;
+    if (!_touchSuppressed && !_personalDragging.value &&
+        held < const Duration(milliseconds: 450)) {
+      if (motion?.mode == PersonalTwoFingerMode.undecided && !_touchMoved) {
+        unawaited(inputModel.tapPersonalRelativeMouse(MouseButtons.right));
+      } else if (motion == null && !_touchMoved) {
+        unawaited(inputModel.tapPersonalRelativeMouse(MouseButtons.left));
+      }
+    }
+    _cancelPersonalTouch();
+  }
+
+  Widget _personalLoupe() {
+    final model = ffi.imageModel;
+    final canvas = ffi.canvasModel;
+    final cursor = inputModel.personalCursorPosition;
+    return Positioned(top: 12, right: 12, child: IgnorePointer(
+      child: AnimatedBuilder(
+        animation: Listenable.merge([model, canvas, cursor]),
+        builder: (_, __) {
+          final position = cursor.value;
+          final display = ffiModel.displaysRect();
+          if (position == null || display == null) return const SizedBox.shrink();
+          final localPosition = position - display.topLeft;
+          final image = model.image;
+          final texture = model.androidTextureId;
+          final width = texture == null
+              ? image?.width.toDouble() ?? 0 : model.androidTextureWidth.toDouble();
+          final height = texture == null
+              ? image?.height.toDouble() ?? 0 : model.androidTextureHeight.toDouble();
+          if (width <= 0 || height <= 0) return const SizedBox.shrink();
+          const inset = 48.0;
+          final zoom = (canvas.scale * 2).clamp(1.0, 8.0).toDouble();
+          return DecoratedBox(
+            decoration: BoxDecoration(border: Border.all(color: Colors.white)),
+            child: SizedBox.square(dimension: 96, child: ClipRect(
+              child: Stack(children: [
+                Positioned(
+                  left: inset - localPosition.dx.clamp(0, width) * zoom,
+                  top: inset - localPosition.dy.clamp(0, height) * zoom,
+                  width: width * zoom,
+                  height: height * zoom,
+                  child: texture == null
+                      ? RawImage(image: image, fit: BoxFit.fill)
+                      : Texture(textureId: texture),
+                ),
+                const Center(child: Icon(Icons.add, color: Colors.white, size: 14)),
+              ]),
+            )),
+          );
+        },
+      ),
+    ));
+  }
   Offset _doubleFinerTapPosition = Offset.zero;
 
   // For mouse mode, we need to block the events when the cursor is in a blocked area.
@@ -127,6 +316,23 @@ class _RawTouchGestureDetectorRegionState
 
   @override
   Widget build(BuildContext context) {
+    if (_personalPrecision) {
+      return Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: _personalPointerDown,
+        onPointerMove: _personalPointerMove,
+        onPointerUp: _personalPointerUp,
+        onPointerCancel: (_) => _cancelPersonalTouch(),
+        child: Stack(fit: StackFit.passthrough, children: [
+          widget.child,
+          ValueListenableBuilder(
+            valueListenable: _personalDragging,
+            builder: (_, dragging, __) =>
+                dragging ? _personalLoupe() : const SizedBox.shrink(),
+          ),
+        ]),
+      );
+    }
     return Listener(
       onPointerDown: _useRelativePan
           ? (event) {
@@ -392,6 +598,10 @@ class _RawTouchGestureDetectorRegionState
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    inputModel.personalTouchEpoch.removeListener(_cancelPersonalTouch);
+    _cancelPersonalTouch();
+    _personalDragging.dispose();
     _endRelativeHoldDrag();
     super.dispose();
   }

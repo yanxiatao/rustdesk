@@ -103,6 +103,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: params['switch_uuid'],
           forceRelay: params['forceRelay'],
           isSharedPassword: params['isSharedPassword'],
+          personalConnectStartedUs: params['personalConnectStartedUs'],
         ),
       ));
       _update_remote_count();
@@ -477,6 +478,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           switchUuid: switchUuid,
           forceRelay: args['forceRelay'],
           isSharedPassword: args['isSharedPassword'],
+          personalConnectStartedUs: args['personalConnectStartedUs'],
         ),
       ));
     } else if (call.method == kWindowDisableGrabKeyboard) {

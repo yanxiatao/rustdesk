@@ -1,0 +1,13 @@
+diff --git a/packages/flutter_tools/bin/tool_backend.dart b/packages/flutter_tools/bin/tool_backend.dart
+index 8122864..a422ded 100644
+--- a/packages/flutter_tools/bin/tool_backend.dart
++++ b/packages/flutter_tools/bin/tool_backend.dart
+@@ -95,7 +95,7 @@ or
+       '-dTrackWidgetCreation=$trackWidgetCreation',
+       '-dBuildMode=$buildMode',
+       '-dTargetFile=$flutterTarget',
+-      '-dTreeShakeIcons="$treeShakeIcons"',
++      '-dTreeShakeIcons=$treeShakeIcons',
+       '-dDartObfuscation=$dartObfuscation',
+       if (bundleSkSLPath != null)
+         '-dBundleSkSLPath=$bundleSkSLPath',

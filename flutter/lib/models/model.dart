@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -26,6 +27,8 @@ import 'package:flutter_hbb/models/user_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
+import 'personal_connection_progress.dart';
+import 'personal_model.dart';
 import 'package:flutter_hbb/models/personal_session.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -132,6 +135,107 @@ class FfiModel with ChangeNotifier {
 
   RxBool waitForImageDialogShow = true.obs;
   Timer? waitForImageTimer;
+  final personalProgress = PersonalConnectionProgress();
+  bool get _personalUx => personalMode && parent.target?.connType == ConnType.defaultConn;
+  Timer? _personalFirstImageDeadline;
+  int? _personalStartedUs;
+  static final _firstImageSamples = PersonalLatencySamples();
+  static final _recoverySamples = PersonalLatencySamples();
+  double? _personalRestoreScale;
+
+  String _personalProgressTag(SessionID id) => '$id-personal-connection';
+
+  void _handlePersonalProgress(
+      Map<String, dynamic> event, SessionID id) {
+    if (!_personalUx) return;
+    final round = int.tryParse(event['round'] as String? ?? '');
+    final stage = event['stage'] as String?;
+    final ffi = parent.target;
+    if (round == null || stage == null || ffi == null || ffi.closed) return;
+    if (stage == 'attached') {
+      personalProgress.attach(round);
+      return;
+    }
+    final wasRecovering = personalProgress.recovering;
+    if (!personalProgress.advance(round, stage)) return;
+    if (stage == 'reconnecting') {
+      if (!wasRecovering) _personalStartedUs = Timeline.now;
+      _beginPersonalRecovery(ffi);
+    }
+    _personalFirstImageDeadline?.cancel();
+    final manager = ffi.dialogManager;
+    manager.dismissByTag(_personalProgressTag(id));
+    final status = switch (stage) {
+      'reconnecting' => '正在建立连接',
+      'authenticating' => '正在验证设备身份',
+      'requesting' => '正在请求连接设备',
+      'negotiating' => '正在建立连接',
+      'relay' => '正在尝试中继',
+      'login' => '正在登录被控设备',
+      'waiting_image' => '已连接，等待画面',
+      _ => null,
+    };
+    if (status == null) return;
+    manager.dismissAll();
+    _showPersonalProgress(manager, id, status);
+    if (stage == 'waiting_image') {
+      waitForFirstImage.value = true;
+      _personalFirstImageDeadline = Timer(const Duration(seconds: 8), () {
+        if (ffi.closed || !personalProgress.awaitingImage) return;
+        manager.dismissByTag(_personalProgressTag(id));
+        _showPersonalProgress(manager, id, '已连接，仍未收到画面', stalled: true);
+      });
+    }
+  }
+
+  void _showPersonalProgress(OverlayDialogManager manager, SessionID id,
+      String status, {bool stalled = false}) {
+    manager.show(
+      (setState, close, context) => CustomAlertDialog(
+        content: Text(personalProgress.recovering ? '正在恢复连接 · $status' : status),
+        actions: [
+          if (stalled) ...[
+            dialogButton('刷新画面', onPressed: () => sessionRefreshVideo(id, pi)),
+            dialogButton('重连', onPressed: () => reconnect(manager, id, false)),
+          ],
+          dialogButton('Cancel', onPressed: closeConnection, isOutline: true),
+        ],
+        onCancel: closeConnection,
+      ),
+      tag: _personalProgressTag(id),
+    );
+  }
+
+  void _beginPersonalRecovery(FFI ffi) {
+    _personalRestoreScale ??= ffi.canvasModel.scale;
+    ffi.imageModel._clearAndroidTextures();
+    ffi.inputModel.setRelativeMouseMode(false);
+    ffi.inputModel.enterOrLeave(false);
+    ffi.inputModel.resetModifiers();
+    ffi.qualityMonitorModel.clearPersonalSession();
+    _cancelPendingMonitorRestore();
+    clearPermissions();
+  }
+
+  void _personalImageReady(SessionID id, OverlayDialogManager manager) {
+    final recovering = personalProgress.recovering;
+    if (!personalProgress.imageReady()) return;
+    _personalFirstImageDeadline?.cancel();
+    manager.dismissByTag(_personalProgressTag(id));
+    final startedUs = _personalStartedUs;
+    if (startedUs == null) return;
+    final scheduler = SchedulerBinding.instance;
+    scheduler.addPostFrameCallback((_) {
+      if (parent.target?.closed != false) return;
+      final elapsed = (Timeline.now - startedUs) ~/ 1000;
+      if (elapsed < 0) return;
+      final samples = recovering ? _recoverySamples : _firstImageSamples;
+      final (count, p95) = samples.add(elapsed);
+      debugPrint('Personal ${recovering ? 'recovery' : 'click to first image'}: '
+          '$elapsed ms, n=$count, P95=$p95 ms (Flutter frame submitted)');
+    });
+    scheduler.ensureVisualUpdate();
+  }
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
   bool terminalReady = false;
@@ -264,6 +368,7 @@ class FfiModel with ChangeNotifier {
     resetRestartReconnectState();
     clearPermissions();
     waitForImageTimer?.cancel();
+    _personalFirstImageDeadline?.cancel();
     timerScreenshot?.cancel();
   }
 
@@ -346,6 +451,8 @@ class FfiModel with ChangeNotifier {
         handleSyncPeerInfo(evt, sessionId, peerId);
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
+      } else if (name == 'personal_connection_stage') {
+        _handlePersonalProgress(evt, sessionId);
       } else if (name == 'connection_ready') {
         parent.target?.qualityMonitorModel.clearPersonalSession();
         setConnectionType(peerId, evt['secure'] == 'true',
@@ -378,9 +485,20 @@ class FfiModel with ChangeNotifier {
         if (value['type'] == 'video_texture') {
           final ffi = parent.target;
           if (ffi != null && !ffi.closed) {
+            final round = value['round'];
+            if (round is int && !personalProgress.isCurrent(round)) return;
             ffi.qualityMonitorModel.updatePersonalVideoSize(value, encoded: false);
             await ffi.imageModel.setAndroidTexture(value);
+            if (round is int && !personalProgress.isCurrent(round)) return;
             if ((value['texture'] as int) >= 0) await ffi.onEvent2UIRgba();
+          }
+        } else if (value['type'] == 'cursor_tracking') {
+          final x = value['x'];
+          final y = value['y'];
+          final ffi = parent.target;
+          if (ffi != null && !ffi.closed && x is int && y is int) {
+            ffi.inputModel.personalCursorPosition.value =
+                Offset(x.toDouble(), y.toDouble());
           }
         } else if (value['type'] == 'video_stats') {
           parent.target?.qualityMonitorModel.updatePersonalVideo(value);
@@ -839,6 +957,7 @@ class FfiModel with ChangeNotifier {
   handleSwitchDisplay(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
     final display = int.parse(evt['display']);
+    if (_personalUx) parent.target?.inputModel.cancelPersonalTouch();
 
     if (_pi.currentDisplay != kAllDisplayValue) {
       if (bind.peerGetSessionsCount(
@@ -938,6 +1057,13 @@ class FfiModel with ChangeNotifier {
       parent.target?.inputModel.setRelativeMouseMode(false);
     }
 
+    if (_personalUx &&
+        (type == 'input-password' || type == 're-input-password' ||
+         type == 'input-2fa' || type == 'error')) {
+      _personalFirstImageDeadline?.cancel();
+      dialogManager.dismissByTag(_personalProgressTag(sessionId));
+    }
+
     if (type == 're-input-password') {
       wrongPasswordDialog(sessionId, dialogManager, type, title, text);
     } else if (type == 'input-2fa') {
@@ -956,10 +1082,12 @@ class FfiModel with ChangeNotifier {
       // title/text for legacy UI and translation reuse; Flutter keeps the last
       // frame briefly, then shows the Connecting overlay.
       if (_restartReconnectDelayTimer == null) {
-        parent.target?.inputModel.setRelativeMouseMode(false);
-        _cancelPendingMonitorRestore();
+        if (!_personalUx) {
+          parent.target?.inputModel.setRelativeMouseMode(false);
+          _cancelPendingMonitorRestore();
+          clearPermissions();
+        }
         bind.sessionReconnect(sessionId: sessionId, forceRelay: false);
-        clearPermissions();
         // Retry once more after the silent window so restart reconnect attempts
         // are spaced by the empirical short cadence instead of only updating UI.
         _restartReconnectDelayTimer =
@@ -1141,6 +1269,10 @@ class FfiModel with ChangeNotifier {
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
     terminalReady = false;
+    if (_personalUx) {
+      bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
+      return;
+    }
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1213,7 +1345,9 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
-    dialogManager.show(
+    if (!(_personalUx &&
+        personalProgress.awaitingImage)) {
+      dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
           content: SelectionArea(child: msgboxContent(type, title, text)),
@@ -1221,8 +1355,9 @@ class FfiModel with ChangeNotifier {
             dialogButton("Cancel", onPressed: onClose, isOutline: true)
           ],
           onCancel: onClose),
-      tag: '$sessionId-waiting-for-image',
-    );
+        tag: '$sessionId-waiting-for-image',
+      );
+    }
     waitForImageDialogShow.value = true;
     waitForImageTimer = Timer(Duration(milliseconds: 1500), () {
       if (waitForFirstImage.isTrue && !isRefreshing) {
@@ -1378,7 +1513,9 @@ class FfiModel with ChangeNotifier {
     // Recent peer is updated by handle_peer_info(ui_session_interface.rs) --> handle_peer_info(client.rs) --> save_config(client.rs)
     bind.mainLoadRecentPeers();
 
-    parent.target?.dialogManager.dismissAll();
+    if (!_personalUx || !personalProgress.awaitingImage) {
+      parent.target?.dialogManager.dismissAll();
+    }
     _pi.version = evt['version'];
     // Note: Relative mouse mode is NOT auto-enabled on connect.
     // Users must manually enable it via toolbar or keyboard shortcut (Ctrl+Alt+Shift+M).
@@ -1473,7 +1610,7 @@ class FfiModel with ChangeNotifier {
           : null;
       // Fallback if the first image event never reaches this tab (multi-UI).
       _pendingRestoreTimer?.cancel();
-      if (pendingMonitorRestore != null) {
+      if (pendingMonitorRestore != null && !personalProgress.recovering) {
         _pendingRestoreTimer = Timer(const Duration(milliseconds: 1500),
             () => parent.target?._applyPendingMonitorRestore());
       }
@@ -1967,6 +2104,12 @@ class ImageModel with ChangeNotifier {
 
   void _refreshAndroidTexture() {
     if (_androidTextures?.isNotEmpty == true) notifyListeners();
+  }
+
+  void _clearAndroidTextures() {
+    if (_androidTextures?.isNotEmpty != true) return;
+    _androidTextures = null;
+    notifyListeners();
   }
 
   Future<void> setAndroidTexture(Map<String, dynamic> event) async {
@@ -3990,6 +4133,9 @@ class CursorModel with ChangeNotifier {
 
 class QualityMonitorData {
   int? requestedFps;
+  int? effectiveFps;
+  String? imageQuality;
+  bool decoderLimited = false;
   Map<String, dynamic> receivedFps = {};
   String? speed;
   int? videoBitrateKbps;
@@ -4033,6 +4179,11 @@ class QualityMonitorModel with ChangeNotifier {
     personalOutputFps = null;
     personalDecodeMs = null;
     _data.requestedFps = null;
+    _data.effectiveFps = null;
+    _data.imageQuality = null;
+    _data.decoderLimited = false;
+    if (_delaySample.value != null) _data.delay = null;
+    _delaySample.clear();
     _data.receivedFps.clear();
     _data.videoBitrateKbps = null;
     notifyListeners();
@@ -4126,6 +4277,7 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  final _delaySample = PersonalDelaySample();
 
   bool get show => _show;
   QualityMonitorData get data => _data;
@@ -4187,8 +4339,12 @@ class QualityMonitorModel with ChangeNotifier {
         _personalStreamPolicy = policy;
       }
       final requestedFps = evt['requested_fps'];
-      if (requestedFps is String && requestedFps.isNotEmpty) {
-        _data.requestedFps = int.tryParse(requestedFps);
+      final statusTick = (evt['speed'] as String?)?.isNotEmpty == true;
+      if (statusTick) {
+        _data.requestedFps = int.tryParse(requestedFps as String? ?? '');
+        _data.effectiveFps = int.tryParse(evt['effective_fps'] as String? ?? '');
+        _data.decoderLimited = evt['decoder_limit'] == 'true';
+        _data.imageQuality = evt['image_quality'] as String?;
       }
       final receivedFps = evt['received_fps'];
       if (receivedFps is String && receivedFps.isNotEmpty) {
@@ -4222,8 +4378,12 @@ class QualityMonitorModel with ChangeNotifier {
           _data.fps = null;
         }
       }
-      if (evt.containsKey('delay') && (evt['delay'] as String).isNotEmpty) {
-        _data.delay = evt['delay'];
+      final delay = evt['delay'] as String?;
+      if (personalMode) {
+        _delaySample.update(delay, statusTick: statusTick);
+        _data.delay = _delaySample.value;
+      } else if (delay?.isNotEmpty == true) {
+        _data.delay = delay;
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
@@ -4392,6 +4552,7 @@ class FFI {
     int? display,
     List<int>? displays,
     String loginMethod = '',
+    int? personalConnectStartedUs,
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -4473,6 +4634,9 @@ class FFI {
     // CAUTION: `sessionStart()` and `sessionStartWithDisplays()` are an async functions.
     // Though the stream is returned immediately, the stream may not be ready.
     // Any operations that depend on the stream should be carefully handled.
+    ffiModel.personalProgress.reset();
+    ffiModel._personalStartedUs = personalConnectStartedUs;
+    ffiModel._personalRestoreScale = null;
     late final Stream<EventToUI> stream;
     if (isNewPeer || display == null || displays == null) {
       stream = bind.sessionStart(sessionId: sessionId, id: id);
@@ -4562,8 +4726,19 @@ class FFI {
           }
           final rgba = platformFFI.getRgba(sessionId, display, sz);
           if (rgba != null) {
-            onEvent2UIRgba();
-            await imageModel.onRgba(display, rgba);
+            final waitingRound = ffiModel.personalProgress.awaitingImageRound;
+            if (waitingRound == null) {
+              onEvent2UIRgba();
+              await imageModel.onRgba(display, rgba);
+            } else {
+              final previousImage = imageModel.image;
+              await imageModel.onRgba(display, rgba);
+              if (ffiModel.personalProgress.awaitingImageRound == waitingRound &&
+                  imageModel.image != null &&
+                  !identical(imageModel.image, previousImage)) {
+                await onEvent2UIRgba();
+              }
+            }
           } else {
             platformFFI.nextRgba(sessionId, display);
           }
@@ -4589,6 +4764,11 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    if (ffiModel._personalUx) {
+      if (ffiModel.personalProgress.recovering &&
+          !ffiModel.personalProgress.awaitingImage) return;
+      ffiModel._personalImageReady(sessionId, dialogManager);
+    }
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();
@@ -4608,6 +4788,13 @@ class FFI {
         }
       } finally {
         _applyPendingMonitorRestore();
+        final restoreScale = ffiModel._personalRestoreScale;
+        ffiModel._personalRestoreScale = null;
+        if (restoreScale != null && isMobile && restoreScale > 0 &&
+            canvasModel.scale > 0) {
+          canvasModel.updateScale(restoreScale / canvasModel.scale,
+              canvasModel.size.center(Offset.zero));
+        }
       }
     }
   }

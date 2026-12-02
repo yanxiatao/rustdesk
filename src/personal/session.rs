@@ -59,6 +59,9 @@ pub(crate) enum Command {
         run: u64,
         enabled: bool,
     },
+    CursorTracking {
+        enabled: bool,
+    },
 }
 
 const MAX_SESSION_JSON: usize = 4096;
@@ -73,13 +76,17 @@ pub(crate) fn validate_peer_event(value: &str) -> ResultType<()> {
         Microphone,
         GamepadStatus,
         Rumble,
+        CursorTracking { x: i32, y: i32 },
         Error,
     }
 
     if value.len() > MAX_SESSION_JSON {
         bail!("个人会话响应过长");
     }
-    serde_json::from_str::<PeerEvent>(value)?;
+    if let PeerEvent::CursorTracking { x, y } = serde_json::from_str::<PeerEvent>(value)? {
+        // The cursor service uses this sentinel when no desktop position is available.
+        hbb_common::anyhow::ensure!(x != i32::MIN && y != i32::MIN, "无效的指针坐标");
+    }
     Ok(())
 }
 

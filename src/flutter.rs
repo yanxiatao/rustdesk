@@ -714,6 +714,11 @@ impl InvokeUiSession for FlutterHandler {
     // unused in flutter
     fn close_success(&self) {}
 
+    #[cfg(feature = "personal")]
+    fn personal_connection_stage(&self, round: u32, stage: &str) {
+        self.push_event("personal_connection_stage", &[("round", round.to_string()), ("stage", stage.to_owned())], &[]);
+    }
+
     fn update_quality_status(&self, status: QualityStatus) {
         const NULL: String = String::new();
         self.push_event(
@@ -732,6 +737,12 @@ impl InvokeUiSession for FlutterHandler {
                 ),
                 #[cfg(feature = "personal")]
                 ("requested_fps", &status.requested_fps.map_or(NULL, |fps| fps.to_string())),
+                #[cfg(feature = "personal")]
+                ("effective_fps", &status.effective_fps.map_or(NULL, |fps| fps.to_string())),
+                #[cfg(feature = "personal")]
+                ("decoder_limit", &status.fps_limited_by_decoder.to_string()),
+                #[cfg(feature = "personal")]
+                ("image_quality", &status.image_quality.unwrap_or_default()),
                 #[cfg(all(target_os = "android", feature = "personal"))]
                 ("personal_stream_policy", &status.personal_stream_policy.map_or(NULL, str::to_owned)),
                 (

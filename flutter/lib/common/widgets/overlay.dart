@@ -599,6 +599,14 @@ class QualityMonitor extends StatelessWidget {
                        if (personalMode) ...[
                          _row("请求帧率上限",
                              qualityMonitorModel.data.requestedFps?.toString() ?? '-'),
+                         _row("生效帧率上限",
+                             qualityMonitorModel.data.effectiveFps?.toString() ?? '—'),
+                         _row("主控屏刷新率",
+                             View.of(context).display.refreshRate > 0
+                                 ? '${View.of(context).display.refreshRate.toStringAsFixed(0)} Hz'
+                                 : '—'),
+                         if (qualityMonitorModel.data.decoderLimited)
+                           _row("限帧原因", "解码余量不足"),
                          _row("接收帧率", qualityMonitorModel.personalReceivedFps ?? '-'),
                          if (qualityMonitorModel.personalOutputFps case final fps?)
                            _row("输出帧率", fps)
@@ -606,11 +614,16 @@ class QualityMonitor extends StatelessWidget {
                            _row("解码帧率", qualityMonitorModel.data.fps ?? '-'),
                        ] else
                          _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
+                      if (personalMode)
+                        _row("Delay",
+                            qualityMonitorModel.data.delay == null
+                                ? '—'
+                                : '${qualityMonitorModel.data.delay} ms')
+                      else
+                        _row(
+                            "Delay",
+                            "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                            rightColor: Colors.green),
                       _row("Target Bitrate",
                           "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
                       _row(
@@ -641,7 +654,21 @@ class QualityMonitor extends StatelessWidget {
                     ],
                   ),
                 )
-              : const SizedBox.shrink()));
+              : personalMode && qualityMonitorModel.personalTransport != null
+                  ? IgnorePointer(child: DecoratedBox(
+                      decoration: BoxDecoration(
+                          color: MyTheme.canvasColor.withAlpha(150)),
+                      child: Padding(padding: const EdgeInsets.all(4),
+                        child: Text([
+                          qualityMonitorModel.personalTransport!,
+                          if (qualityMonitorModel.personalStreamPolicy case final policy?) policy,
+                          if (qualityMonitorModel.data.imageQuality case final quality?)
+                            translate(quality),
+                          if (qualityMonitorModel.data.decoderLimited) '解码限帧',
+                        ].join(' · ')),
+                      ),
+                    ))
+                  : const SizedBox.shrink()));
 }
 
 class BlockableOverlayState extends OverlayKeyState {

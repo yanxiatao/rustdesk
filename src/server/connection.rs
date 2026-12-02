@@ -331,6 +331,24 @@ impl ConnAuditPrimaryAuth {
     }
 }
 
+#[cfg(feature = "personal")]
+#[derive(Default)]
+struct PersonalClickApproval {
+    waiting: bool,
+}
+
+#[cfg(feature = "personal")]
+impl PersonalClickApproval {
+    fn after_verified_password(&mut self, requires_click: bool) -> Option<&'static str> {
+        self.waiting = requires_click;
+        requires_click.then_some(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS)
+    }
+
+    fn confirm(&mut self) -> bool {
+        std::mem::take(&mut self.waiting)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
 enum ConnAuditTwoFactor {
@@ -382,6 +400,8 @@ pub struct Connection {
     authorized: bool,
     #[cfg(feature = "personal")]
     personal_grant: Option<crate::personal::Grant>,
+    #[cfg(feature = "personal")]
+    personal_click_approval: PersonalClickApproval,
     #[cfg(all(feature = "personal", windows))]
     personal_low_bandwidth: bool,
     #[cfg(all(feature = "personal", windows))]
@@ -640,6 +660,8 @@ impl Connection {
             personal_receipts: None,
             #[cfg(feature = "personal")]
             personal_grant,
+            #[cfg(feature = "personal")]
+            personal_click_approval: PersonalClickApproval::default(),
             #[cfg(all(feature = "personal", windows))]
             extension_display: None,
             #[cfg(all(feature = "personal", windows))]
@@ -891,11 +913,15 @@ impl Connection {
                     match data {
                         ipc::Data::Authorize => {
                             if conn.requires_personal_password() {
-                                continue;
+                                #[cfg(feature = "personal")]
+                                if !conn.personal_click_approval.confirm() {
+                                    continue;
+                                }
+                            } else {
+                                conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
+                                conn.trusted_device = None;
+                                conn.require_2fa.take();
                             }
-                            conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
-                            conn.trusted_device = None;
-                            conn.require_2fa.take();
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
                             }
@@ -951,6 +977,7 @@ impl Connection {
                                 #[cfg(all(feature = "personal", windows))]
                                 if !enabled {
                                     conn.personal_gamepads.take();
+                                    conn.set_personal_cursor_tracking(false);
                                     conn.stop_personal_microphone("被控端已关闭键鼠权限").await;
                                 }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
@@ -2414,6 +2441,9 @@ impl Connection {
             if self.personal_grant.is_some() && self.is_remote() {
                 platform_additions.insert("personal_session".into(), json!(true));
                 platform_additions.insert("personal_virtual_mic".into(), json!(true));
+                if self.lr.my_platform == "Android" {
+                    platform_additions.insert(NAME_PERSONAL_CURSOR_TRACKING.into(), json!(true));
+                }
                 if matches!(&self.stream, Stream::WebRTC(stream) if stream.is_secured()) {
                     platform_additions.insert(crate::personal::video_receipts::CAPABILITY.into(), json!(true));
                 } else if self.personal_grant.as_ref().is_some_and(|grant| grant.relay_bitrate_kbps.is_some())
@@ -2757,6 +2787,8 @@ impl Connection {
             self.services_subed = true;
             if let Some(s) = self.server.upgrade() {
                 let mut noperms = Vec::new();
+                #[cfg(all(windows, feature = "personal"))]
+                noperms.push(NAME_PERSONAL_CURSOR_TRACKING);
                 if !self.peer_keyboard_enabled() && !self.show_remote_cursor {
                     noperms.push(NAME_CURSOR);
                 }
@@ -3400,6 +3432,7 @@ impl Connection {
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
             #[cfg(feature = "personal")]
             if let Some(grant) = &self.personal_grant {
+                self.personal_click_approval = PersonalClickApproval::default();
                 if !grant.permits_login(&lr) {
                     self.send_login_error("Login does not match the authenticated personal session").await;
                     return false;
@@ -3539,10 +3572,12 @@ impl Connection {
             let allow_logon_screen_password =
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
+            let approve_mode = password::approve_mode();
+            let click_only = approve_mode == ApproveMode::Click && !allow_logon_screen_password;
+            let personal_click = self.requires_personal_password() && click_only;
 
             if !self.requires_personal_password()
-                && ((password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
-                    || password::approve_mode() == ApproveMode::Both && !password::has_valid_password())
+                && (click_only || approve_mode == ApproveMode::Both && !password::has_valid_password())
             {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if should_use_terminal_os_login_scope(self.terminal, &lr.os_login.username) {
@@ -3572,7 +3607,11 @@ impl Connection {
                         return keep_alive;
                     }
                 }
-                self.try_start_cm(lr.my_id, lr.my_name, false);
+                if personal_click {
+                    self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_EMPTY).await;
+                } else {
+                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                }
             } else {
                 let (failure, res) = self.check_failure(0).await;
                 if !res {
@@ -3583,11 +3622,24 @@ impl Connection {
                     self.check_update_temporary_password(false);
                     self.send_login_error(crate::client::LOGIN_MSG_PASSWORD_WRONG)
                         .await;
-                    self.try_start_cm(lr.my_id, lr.my_name, false);
+                    if !personal_click {
+                        self.try_start_cm(lr.my_id, lr.my_name, false);
+                    }
                 } else {
                     self.update_failure_with_scope(failure, true, 0, FailureScope::Default);
                     if !self.begin_trusted_device().await {
                         return false;
+                    }
+                    #[cfg(feature = "personal")]
+                    if let Some(login_response) = self
+                        .personal_click_approval
+                        .after_verified_password(personal_click)
+                    {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        self.try_start_cm_ipc();
+                        self.try_start_cm(lr.my_id, lr.my_name, false);
+                        self.send_login_error(login_response).await;
+                        return true;
                     }
                     if !self.send_logon_response_and_keep_alive().await {
                         return false;
@@ -5669,7 +5721,10 @@ impl Connection {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
                 #[cfg(all(feature = "personal", windows))]
-                if self.disable_keyboard { self.personal_gamepads.take(); }
+                if self.disable_keyboard {
+                    self.personal_gamepads.take();
+                    self.set_personal_cursor_tracking(false);
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -7940,6 +7995,21 @@ mod test {
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
     static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn personal_click_only_waits_for_local_confirmation_after_password() {
+        let mut approval = PersonalClickApproval::default();
+        assert!(!approval.confirm());
+        assert_eq!(
+            approval.after_verified_password(true),
+            Some(crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS),
+        );
+        assert!(approval.confirm());
+        assert!(!approval.confirm());
+        assert_eq!(approval.after_verified_password(false), None);
+        assert!(!approval.confirm());
+    }
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()

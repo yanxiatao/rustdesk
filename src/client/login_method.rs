@@ -7,6 +7,8 @@ pub(super) enum LoginMethod {
     RequestApproval,
     #[cfg(feature = "personal")]
     ExtendedDisplay,
+    #[cfg(feature = "personal")]
+    HighRefresh,
 }
 
 impl LoginConfigHandler {
@@ -15,6 +17,8 @@ impl LoginConfigHandler {
             "request-approval" => LoginMethod::RequestApproval,
             #[cfg(feature = "personal")]
             "personal-extension" => LoginMethod::ExtendedDisplay,
+            #[cfg(feature = "personal")]
+            "personal-high-refresh" => LoginMethod::HighRefresh,
             _ => return false,
         };
         true
@@ -30,6 +34,8 @@ impl LoginConfigHandler {
             LoginMethod::RequestApproval => "request-approval",
             #[cfg(feature = "personal")]
             LoginMethod::ExtendedDisplay => "personal-extension",
+            #[cfg(feature = "personal")]
+            LoginMethod::HighRefresh => "personal-high-refresh",
         }
     }
 }
@@ -115,6 +121,41 @@ mod tests {
                 method == "request-approval"
             );
         }
+    }
+
+    #[cfg(feature = "personal")]
+    #[test]
+    fn high_refresh_login_uses_a_session_fps_override() {
+        let id = format!("high-refresh-test-{}", uuid::Uuid::new_v4());
+        let mut config = PeerConfig::default();
+        let fps_key = base::config::keys::OPTION_CUSTOM_FPS;
+        config.options.insert(fps_key.to_owned(), "30".into());
+        config.store(&id);
+        let login = |method: &str| {
+            let mut lc = client::LoginConfigHandler::default();
+            lc.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, None, method);
+            lc
+        };
+        let login_fps = |lc: &client::LoginConfigHandler| {
+            lc.create_login_msg(String::new(), String::new(), Vec::new())
+                .login_request()
+                .option
+                .custom_fps
+        };
+        let mut high_refresh = login("personal-high-refresh");
+        let high_refresh_fps = login_fps(&high_refresh);
+        let normal_fps = login_fps(&login(""));
+        let session_option = high_refresh.get_option(fps_key);
+        let saved = PeerConfig::load(&id).options.get(fps_key).cloned();
+        let manual = high_refresh.set_custom_fps(30, true);
+        let updated_option = high_refresh.get_option(fps_key);
+        PeerConfig::remove(&id);
+        assert_eq!(high_refresh_fps, 120);
+        assert_eq!(normal_fps, 30);
+        assert_eq!(saved.as_deref(), Some("30"));
+        assert_eq!(session_option, "120");
+        assert_eq!(manual.misc().option().custom_fps, 30);
+        assert_eq!(updated_option, "30");
     }
 
     #[tokio::test]

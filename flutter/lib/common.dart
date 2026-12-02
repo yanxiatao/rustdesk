@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' show Timeline;
 import 'dart:math';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
@@ -2558,7 +2559,8 @@ connectMainDesktop(String id,
     String? password,
     String? connToken,
     bool? isSharedPassword,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    int? personalConnectStartedUs}) async {
   if (isFileTransfer) {
     await rustDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
@@ -2592,7 +2594,8 @@ connectMainDesktop(String id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        personalConnectStartedUs: personalConnectStartedUs);
   }
 }
 
@@ -2611,8 +2614,13 @@ connect(BuildContext context, String id,
     String? password,
     String? connToken,
     bool? isSharedPassword,
-    String loginMethod = ''}) async {
+    String loginMethod = '',
+    int? personalConnectStartedUs}) async {
   if (id == '') return;
+  if (personalMode &&
+      !(isFileTransfer || isViewCamera || isTerminal || isTcpTunneling || isRDP)) {
+    personalConnectStartedUs ??= Timeline.now;
+  }
   if (!isDesktop || desktopType == DesktopType.main) {
     try {
       if (Get.isRegistered<IDTextEditingController>()) {
@@ -2645,6 +2653,7 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        personalConnectStartedUs: personalConnectStartedUs,
       );
     } else {
       await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2659,6 +2668,8 @@ connect(BuildContext context, String id,
         'forceRelay': forceRelay,
         'connToken': connToken,
         'loginMethod': loginMethod,
+        if (personalConnectStartedUs != null)
+          'personalConnectStartedUs': personalConnectStartedUs,
       });
     }
   } else {
@@ -2757,7 +2768,8 @@ connect(BuildContext context, String id,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                personalConnectStartedUs: personalConnectStartedUs),
           ),
         );
       }

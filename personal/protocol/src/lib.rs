@@ -138,6 +138,14 @@ pub enum Access {
         alias: String,
         platform: String,
     },
+    EnrollRecoverable {
+        code: EnrollmentCode,
+        id: String,
+        public_key: Secret,
+        alias: String,
+        platform: String,
+        retry_key: Secret,
+    },
     Authenticate {
         id: String,
         token: Secret,
