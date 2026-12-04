@@ -1,5 +1,6 @@
 import com.google.protobuf.gradle.*
 import groovy.json.JsonSlurper
+import java.time.Instant
 
 plugins {
     id "com.google.protobuf" version "0.9.4"
@@ -82,6 +83,10 @@ protobuf {
 }
 
 def personalBuild = System.getenv("RUSTDESK_PERSONAL_BUILD") == "1"
+// Use UTC build time for personal APKs so local and CI builds share one version sequence.
+def appVersionCode = personalBuild
+    ? Math.toIntExact(Instant.now().epochSecond - Instant.parse("2026-01-01T00:00:00Z").epochSecond + 5000L)
+    : flutterVersionCode.toInteger()
 
 android {
     namespace "com.carriez.flutter_hbb"
@@ -120,7 +125,7 @@ android {
         }
         minSdkVersion(personalBuild ? 23 : 22)
         targetSdkVersion 36
-        versionCode flutterVersionCode.toInteger()
+        versionCode appVersionCode
         versionName flutterVersionName
     }
 

@@ -1774,6 +1774,22 @@ jobs:
           files: |
             ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
+      - name: Verify personal Android APK
+        if: ${{ inputs.personal-client && matrix.job.arch == 'aarch64' }}
+        env:
+          SIGNED_APK: ${{ steps.sign-rustdesk.outputs.signedReleaseFile }}
+        run: |
+          apk="${SIGNED_APK:-signed-apk/rustdesk-${VERSION}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk}"
+          build_tools="$ANDROID_HOME/build-tools/$ANDROID_SIGN_TOOL_VERSION"
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          version_code=$(sed -n "s/^package: name='com\.carriez\.flutter_hbb\.personal' versionCode='\([0-9][0-9]*\)'.*/\1/p" <<< "$badging")
+          if [[ -z "$version_code" || "$version_code" -le 4113 ]]; then
+            echo "::error::Personal Android APK must have versionCode > 4113. Found ${version_code:-none}."
+            exit 1
+          fi
+          echo "Personal Android APK versionCode=$version_code"
+          "$build_tools/apksigner" verify --print-certs "$apk"
+
       - name: Upload personal Android APK
         if: ${{ inputs.personal-client && matrix.job.arch == 'aarch64' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

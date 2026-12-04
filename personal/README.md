@@ -42,6 +42,8 @@ Windows x64 与 Android arm64 的 480 FPS、8K 虚拟屏、省流、会话横屏
 
 仓库的「RustDesk 个人版」工作流可构建 Windows x64 MSI、Android arm64 APK 和路由器服务端。使用发布用 Android 签名时配置仓库的 `ANDROID_SIGNING_KEY`、`ANDROID_ALIAS`、`ANDROID_KEY_STORE_PASSWORD` 和 `ANDROID_KEY_PASSWORD`。欠缺这些密钥时工作流上传用于安装测试的调试签名 APK。
 
+个人版 Android 的本地包和 CI 包按 UTC 构建时间自动生成 `versionCode`，本地打包无需手填 `--build-number`。用 `flutter build apk --release --target-platform android-arm64 --split-per-abi` 生成 arm64 包。两处使用同一签名证书时，较晚构建的包可以覆盖安装较早的包。
+
 本地打包沿用工作流的编译选项。设置 `RUSTDESK_PERSONAL_BUILD=1` 后，Windows x64 用 `python build.py --portable --flutter --skip-portable-pack --hwcodec --vram`，Android arm64 用 `flutter/ndk_arm64.sh`。两端都需要 VCPKG 提供的 FFmpeg 库才能启用硬件编解码。在远控会话的连接详情中核对实际启用的编码格式和帧率。
 
 Windows x64 个人版安装包在 `mttvdd` 目录附带 VirtualDrivers Virtual Display Driver（MttVDD）。在 Windows 被控端打开「设置 → 常规 → 高刷虚拟显示驱动」，点击「安装高刷驱动」并确认管理员提示。超级屏和无线副屏每次由一个会话独占虚拟屏。有实体屏时，请在 Windows 显示设置中启用虚拟屏并选择「扩展这些显示器」。可用分辨率和刷新率以 Windows 为该虚拟屏列出的模式为准。[高刷虚拟显示驱动验收](UU功能与验收.md#更换-windows-个人版高刷虚拟显示驱动)
